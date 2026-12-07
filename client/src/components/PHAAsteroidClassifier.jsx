@@ -1,0 +1,1463 @@
+import React, { useState, useEffect, useMemo, useRef, useCallback } from "react";
+import {
+  AlertTriangle,
+  CheckCircle2,
+  Upload,
+  Download,
+  ChevronLeft,
+  ChevronRight,
+  Search,
+  RefreshCw,
+  Trash2,
+  ZoomIn,
+  ZoomOut,
+  Plus,
+} from "lucide-react";
+
+const MAX_BROWSER_ROWS = 25000;
+
+const FEATURE_META = [
+  { key: "neo", label: "NEO Flag", unit: "0 / 1", step: "1", desc: "Near-Earth Object (1 = Yes, 0 = No)" },
+  { key: "H", label: "Absolute Mag (H)", unit: "mag", step: "0.01", desc: "Lower H means larger/brighter asteroid" },
+  { key: "e", label: "Eccentricity (e)", unit: "0–1", step: "0.0001", desc: "0 = circle, closer to 1 = elongated" },
+  { key: "a", label: "Semi-Major Axis (a)", unit: "AU", step: "0.0001", desc: "Mean distance from the Sun" },
+  { key: "q", label: "Perihelion (q)", unit: "AU", step: "0.0001", desc: "Closest approach to the Sun" },
+  { key: "i", label: "Inclination (i)", unit: "deg", step: "0.001", desc: "Tilt relative to ecliptic plane" },
+  { key: "om", label: "Asc. Node (om)", unit: "deg", step: "0.001", desc: "Longitude of ascending node" },
+  { key: "w", label: "Arg. Perihelion (w)", unit: "deg", step: "0.001", desc: "Orientation of ellipse in orbital plane" },
+  { key: "ma", label: "Mean Anomaly (ma)", unit: "deg", step: "0.001", desc: "Position along orbit at epoch" },
+  { key: "ad", label: "Aphelion (ad)", unit: "AU", step: "0.0001", desc: "Farthest distance from the Sun" },
+  { key: "n", label: "Mean Motion (n)", unit: "deg/d", step: "0.0001", desc: "Angular speed around the Sun" },
+  { key: "per", label: "Orbital Period (per)", unit: "days", step: "0.1", desc: "Time for one full solar orbit" },
+];
+
+const PANEL_CLS =
+  "rounded border border-[#2d2d2d] bg-[#0b0b0b] shadow-[inset_0_1px_0_0_rgba(255,255,255,0.05)]";
+const INPUT_CLS =
+  "w-full rounded-[3px] border border-[#3a3a3a] bg-[#141414] px-2.5 py-1.5 font-mono tabular-nums text-sm text-neutral-100 transition hover:border-[#555555] focus:border-white focus:bg-[#191919] focus:outline-none";
+const BTN_SECONDARY_CLS =
+  "rounded-[3px] border border-[#363636] bg-[#141414] text-neutral-200 transition hover:border-[#5c5c5c] hover:bg-[#202020] hover:text-white disabled:opacity-35";
+const BTN_ACTION_CLS =
+  "rounded-[3px] border border-[#4a4a4a] bg-[#1c1c1c] text-white shadow-sm transition hover:border-neutral-300 hover:bg-[#262626] disabled:opacity-40";
+
+const SAMPLE_CSV_TEXT = `name,neo,pha,H,e,a,q,i,om,w,ma,ad,n,per,class
+1 Ceres,0,0,3.40,0.076009,2.769165,2.558684,10.594067,80.305531,73.597695,77.372098,2.979647,0.213885,1683.145703,MBA
+2 Pallas,0,0,4.20,0.229972,2.773841,2.135935,34.832932,173.024741,310.202392,144.975675,3.411748,0.213345,1687.410992,MBA
+3 Juno,0,0,5.33,0.256936,2.668285,1.982706,12.991043,169.851482,248.066193,125.435355,3.353865,0.226129,1592.013769,MBA
+4 Vesta,0,0,3.00,0.088721,2.361418,2.151909,7.141771,103.810804,150.728541,95.861938,2.570926,0.271609,1325.432763,MBA
+5 Astraea,0,0,6.90,0.190913,2.574037,2.082619,5.367427,141.571026,358.648418,17.846343,3.065455,0.238661,1508.414421,MBA
+99942 Apophis,1,1,19.70,0.191195,0.922438,0.746072,3.331369,204.446028,126.401879,215.541928,1.098804,1.112672,323.545312,ATE
+101955 Bennu,1,1,20.19,0.203745,1.126391,0.896894,6.034939,2.060867,66.223068,101.703948,1.355888,0.824419,436.648728,APO
+1862 Apollo,1,1,16.25,0.559862,1.470694,0.647309,6.352995,35.736655,285.852564,142.391042,2.294079,0.552509,651.572984,APO
+4179 Toutatis,1,1,15.30,0.629032,2.536418,0.940928,0.446583,124.289652,278.798531,264.112349,4.131908,0.244006,1475.371248,APO
+433 Eros,1,0,10.31,0.222728,1.458273,1.133475,10.827591,304.322163,178.816591,246.904129,1.783071,0.559577,643.342817,AMO
+1036 Ganymed,1,0,9.45,0.533772,2.664969,1.242483,26.680736,215.517512,132.428114,19.124653,4.087455,0.226551,1589.042811,AMO
+25143 Itokawa,1,1,19.20,0.280117,1.324118,0.953210,1.621401,69.080390,162.814769,329.874210,1.695026,0.646812,556.575432,APO`;
+
+function splitCSVLine(line) {
+  if (!line.includes('"')) {
+    return line.split(",").map((s) => s.trim());
+  }
+  const cells = [];
+  let field = "";
+  let inQuotes = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    const next = line[i + 1];
+    if (inQuotes) {
+      if (ch === '"' && next === '"') {
+        field += '"';
+        i++;
+      } else if (ch === '"') {
+        inQuotes = false;
+      } else {
+        field += ch;
+      }
+    } else if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === ",") {
+      cells.push(field.trim());
+      field = "";
+    } else {
+      field += ch;
+    }
+  }
+  cells.push(field.trim());
+  return cells;
+}
+
+function parseBin(val) {
+  if (val === undefined || val === null || val === "") return null;
+  const s = String(val).trim().toLowerCase();
+  if (["1", "1.0", "y", "yes", "true"].includes(s)) return 1;
+  if (["0", "0.0", "n", "no", "false"].includes(s)) return 0;
+  const num = Number(s);
+  return num === 0 || num === 1 ? num : null;
+}
+
+function parseNullableFloat(val) {
+  if (val === undefined || val === null) return null;
+  const s = String(val).trim();
+  if (!s || ["nan", "null", "none", "na"].includes(s.toLowerCase())) return null;
+  const num = Number(s);
+  return Number.isFinite(num) ? num : null;
+}
+
+// Fast RFC-4180 CSV parser aligned 1:1 with pandas dropna(how="all")
+function parseCSV(text, maxRows = MAX_BROWSER_ROWS) {
+  const cleanText = text.replace(/^\uFEFF/, "");
+  const lines = cleanText.split(/\r?\n/);
+  if (lines.length < 2) return { rows: [], totalRows: 0, truncated: false };
+
+  let headerIdx = -1;
+  let headers = [];
+  for (let i = 0; i < lines.length; i++) {
+    if (!lines[i].trim()) continue;
+    const cells = splitCSVLine(lines[i]);
+    if (cells.some((c) => c !== "")) {
+      headers = cells;
+      headerIdx = i;
+      break;
+    }
+  }
+  if (headerIdx === -1 || headers.length === 0) {
+    return { rows: [], totalRows: 0, truncated: false };
+  }
+
+  // Map exact column names + lowercase fallback for NASA/custom headers
+  const exactIndex = new Map();
+  const lowerIndex = new Map();
+  headers.forEach((h, i) => {
+    const clean = h.trim();
+    if (!exactIndex.has(clean)) exactIndex.set(clean, i);
+    const low = clean.toLowerCase();
+    if (!lowerIndex.has(low)) lowerIndex.set(low, i);
+  });
+
+  const colIdx = (name) => {
+    if (exactIndex.has(name)) return exactIndex.get(name);
+    return lowerIndex.get(name.toLowerCase()) ?? -1;
+  };
+
+  const idxName = colIdx("name");
+  const idxFullName = colIdx("full_name");
+  const idxPdes = colIdx("pdes");
+  const idxSpkid = colIdx("spkid");
+  const idxId = colIdx("id");
+  const idxClass = colIdx("class");
+  const idxPha = colIdx("pha");
+  const idxNeo = colIdx("neo");
+  const featureCols = FEATURE_META.filter((f) => f.key !== "neo").map((f) => [f.key, colIdx(f.key)]);
+
+  const parsedRows = [];
+  let totalRows = 0;
+
+  for (let i = headerIdx + 1; i < lines.length; i++) {
+    const line = lines[i];
+    if (!line || !line.trim()) continue;
+    if (parsedRows.length >= maxRows) {
+      // Count remaining non-empty lines without allocating objects
+      if (line.replace(/,/g, "").trim() !== "") totalRows++;
+      continue;
+    }
+
+    const cells = splitCSVLine(line);
+    if (!cells.some((c) => c !== "")) continue;
+
+    const rowIdx = totalRows;
+    totalRows++;
+
+    const getCell = (idx) => (idx >= 0 ? cells[idx] ?? "" : "");
+    const displayName =
+      getCell(idxName) ||
+      getCell(idxFullName) ||
+      getCell(idxPdes) ||
+      getCell(idxSpkid) ||
+      getCell(idxId) ||
+      `Asteroid #${rowIdx + 1}`;
+
+    const obj = {
+      _rowIdx: rowIdx,
+      name: displayName,
+      class: getCell(idxClass) || "UNK",
+      pha: parseBin(getCell(idxPha)),
+      neo: parseBin(getCell(idxNeo)) ?? 0,
+    };
+
+    for (const [key, cIdx] of featureCols) {
+      obj[key] = parseNullableFloat(getCell(cIdx));
+    }
+    parsedRows.push(obj);
+  }
+
+  return {
+    rows: parsedRows,
+    totalRows,
+    truncated: totalRows > parsedRows.length,
+  };
+}
+
+function deriveOrbitClass(aVal, qVal, adVal) {
+  const a = Number(aVal);
+  const q = Number(qVal);
+  const ad = Number(adVal);
+  if (!Number.isFinite(a) || !Number.isFinite(q) || !Number.isFinite(ad)) return "UNK";
+  if (aVal === null || qVal === null || adVal === null || aVal === "" || qVal === "" || adVal === "") {
+    return "UNK";
+  }
+  if (q < 1.3) {
+    if (a < 1.0 && ad < 0.983) return "IEO";
+    if (a < 1.0 && ad >= 0.983) return "ATE";
+    if (a >= 1.0 && q < 1.017) return "APO";
+    return "AMO";
+  }
+  if (a < 2.0 && q > 1.666) return "IMB";
+  if (a >= 2.0 && a <= 3.2 && q > 1.666) return "MBA";
+  if (a > 3.2 && a < 5.0) return "OMB";
+  if (a >= 5.0 && a <= 5.4) return "TJN";
+  if (a > 30.1) return "TNO";
+  if (a > 5.4) return "CEN";
+  return "MCA";
+}
+
+function createCustomAsteroid() {
+  return {
+    _rowIdx: null,
+    _isCustom: true,
+    name: "Custom Asteroid",
+    class: "UNK",
+    pha: null,
+    neo: 1,
+    H: null,
+    e: null,
+    a: null,
+    q: null,
+    i: null,
+    om: null,
+    w: null,
+    ma: null,
+    ad: null,
+    n: null,
+    per: null,
+  };
+}
+
+function computeMetricsFromCounts(tp, fp, tn, fn) {
+  const total = tp + fp + tn + fn;
+  const precision = tp + fp > 0 ? tp / (tp + fp) : null;
+  const recall = tp + fn > 0 ? tp / (tp + fn) : null;
+  const f1 =
+    precision !== null && recall !== null
+      ? precision + recall > 0
+        ? (2 * precision * recall) / (precision + recall)
+        : 0
+      : null;
+  const accuracy = total > 0 ? (tp + tn) / total : null;
+  return { tp, fp, tn, fn, total, precision, recall, f1, accuracy };
+}
+
+function computeBestF1FromHist(posHist, negHist) {
+  const totalPos = posHist.reduce((a, b) => a + b, 0);
+  const totalNeg = negHist.reduce((a, b) => a + b, 0);
+  const total = totalPos + totalNeg;
+  if (total === 0 || totalPos === 0) return null;
+
+  let tp = 0;
+  let fp = 0;
+  let best = null;
+
+  for (let b = 999; b >= 10; b--) {
+    tp += posHist[b];
+    fp += negHist[b];
+    const p = tp + fp > 0 ? tp / (tp + fp) : 0;
+    const r = tp / totalPos;
+    const f1 = p + r > 0 ? (2 * p * r) / (p + r) : 0;
+    if (!best || f1 > best.f1) {
+      best = {
+        threshold: b / 1000,
+        f1,
+        precision: p,
+        recall: r,
+        accuracy: (tp + (totalNeg - fp)) / total,
+      };
+    }
+  }
+  return best;
+}
+
+function PhaBadge({ prediction }) {
+  const isPha = prediction === 1;
+  return (
+    <span
+      className={`shrink-0 rounded-[2px] border px-1.5 py-0.5 font-mono text-[11px] font-medium ${
+        isPha
+          ? "border-red-800/80 bg-red-950/40 text-red-400"
+          : "border-emerald-800/80 bg-emerald-950/40 text-emerald-400"
+      }`}
+    >
+      {isPha ? "PHA" : "Safe"}
+    </span>
+  );
+}
+
+function OrbitVisualizer({ asteroid }) {
+  const [zoom, setZoom] = useState(1.0);
+  const rawA = Number(asteroid.a);
+  const rawE = Number(asteroid.e);
+  const rawQ = Number(asteroid.q);
+  const rawAd = Number(asteroid.ad);
+  const rawI = Number(asteroid.i);
+
+  const a = Math.max(0.2, Number.isFinite(rawA) && asteroid.a !== null ? rawA : 1.5);
+  const e = Math.min(0.95, Math.max(0, Number.isFinite(rawE) && asteroid.e !== null ? rawE : 0.1));
+  const b = a * Math.sqrt(1 - e * e);
+  const c = a * e;
+  const rotDeg = ((Number(asteroid.om) || 0) + (Number(asteroid.w) || 0)) % 360;
+
+  const maxRadius = Math.max(3.4, a * (1 + e) * 1.15);
+  const scale = (135 / maxRadius) * zoom;
+  const cx = 180;
+  const cy = 155;
+
+  const qVal = asteroid.q !== null && Number.isFinite(rawQ) ? rawQ : a * (1 - e);
+  const adVal = asteroid.ad !== null && Number.isFinite(rawAd) ? rawAd : a * (1 + e);
+  const crossesEarth = qVal <= 1.05 && adVal >= 0.95;
+
+  return (
+    <div className={`${PANEL_CLS} p-4`}>
+      <div className="mb-3 flex items-center justify-between">
+        <div>
+          <h3 className="text-xs font-medium uppercase tracking-wider text-neutral-300">
+            2D Ecliptic Orbit Projection
+          </h3>
+          <p className="mt-0.5 font-mono tabular-nums text-[11px] text-neutral-400">
+            q {asteroid.q !== null && Number.isFinite(rawQ) ? rawQ.toFixed(3) : "—"} AU · ad{" "}
+            {asteroid.ad !== null && Number.isFinite(rawAd) ? rawAd.toFixed(3) : "—"} AU · i{" "}
+            {asteroid.i !== null && Number.isFinite(rawI) ? rawI.toFixed(1) : "—"}°
+          </p>
+        </div>
+        <div className="flex items-center gap-1">
+          <button
+            onClick={() => setZoom((z) => Math.max(0.5, Number((z - 0.25).toFixed(2))))}
+            className={`${BTN_SECONDARY_CLS} p-1.5`}
+            title="Zoom Out"
+          >
+            <ZoomOut className="h-3.5 w-3.5" />
+          </button>
+          <span className="w-11 text-center font-mono tabular-nums text-xs text-neutral-300">
+            {Math.round(zoom * 100)}%
+          </span>
+          <button
+            onClick={() => setZoom((z) => Math.min(3.5, Number((z + 0.25).toFixed(2))))}
+            className={`${BTN_SECONDARY_CLS} p-1.5`}
+            title="Zoom In"
+          >
+            <ZoomIn className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      </div>
+
+      <svg viewBox="0 0 360 310" className="h-64 w-full rounded-[3px] border border-[#2a2a2a] bg-black">
+        <line x1="0" y1={cy} x2="360" y2={cy} stroke="#161616" strokeWidth="1" />
+        <line x1={cx} y1="0" x2={cx} y2="310" stroke="#161616" strokeWidth="1" />
+
+        {/* Main Asteroid Belt (2.2 - 3.2 AU) */}
+        <circle
+          cx={cx}
+          cy={cy}
+          r={2.7 * scale}
+          fill="none"
+          stroke="rgba(255,255,255,0.06)"
+          strokeWidth={Math.max(2, 1.0 * scale)}
+        />
+
+        {/* Mars Orbit (1.52 AU) */}
+        <circle
+          cx={cx}
+          cy={cy}
+          r={1.52 * scale}
+          fill="none"
+          stroke="rgba(248,113,113,0.35)"
+          strokeDasharray="3 3"
+          strokeWidth="1"
+        />
+
+        {/* Earth Orbit (1.0 AU) */}
+        <circle
+          cx={cx}
+          cy={cy}
+          r={1.0 * scale}
+          fill="none"
+          stroke="rgba(56,189,248,0.75)"
+          strokeWidth="1.25"
+        />
+
+        {/* Asteroid Orbit */}
+        <g transform={`rotate(${rotDeg} ${cx} ${cy})`}>
+          <ellipse
+            cx={cx - c * scale}
+            cy={cy}
+            rx={a * scale}
+            ry={b * scale}
+            fill="none"
+            stroke={crossesEarth ? "#ef4444" : "#22c55e"}
+            strokeWidth="1.75"
+          />
+          <circle cx={cx + (a - c) * scale} cy={cy} r="3.5" fill={crossesEarth ? "#ef4444" : "#22c55e"} />
+        </g>
+
+        {/* Sun */}
+        <circle cx={cx} cy={cy} r="7.5" fill="none" stroke="rgba(250,204,21,0.35)" strokeWidth="1" />
+        <circle cx={cx} cy={cy} r="3.5" fill="#facc15" />
+
+        {/* Legend */}
+        <g
+          transform="translate(10, 15)"
+          fontSize="9"
+          fill="#888888"
+          fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
+        >
+          <circle cx="4" cy="-3" r="2.5" fill="#38bdf8" />
+          <text x="11" y="0">Earth 1.0 AU</text>
+          <circle cx="96" cy="-3" r="2.5" fill="#f87171" />
+          <text x="103" y="0">Mars 1.52 AU</text>
+          <circle cx="192" cy="-3" r="2.5" fill={crossesEarth ? "#ef4444" : "#22c55e"} />
+          <text x="199" y="0">Target</text>
+        </g>
+      </svg>
+
+      <div className="mt-2.5 flex items-center justify-between text-xs">
+        <span className="text-neutral-400">
+          Class <span className="font-mono text-neutral-100">{asteroid.class || "UNK"}</span>
+        </span>
+        <span className="flex items-center gap-1.5 font-mono text-[11px]">
+          <span className={`h-1.5 w-1.5 rounded-full ${crossesEarth ? "bg-red-500" : "bg-emerald-500"}`} />
+          <span className={crossesEarth ? "text-red-400" : "text-neutral-300"}>
+            {crossesEarth ? "Crosses Earth Orbit (1 AU)" : "Outside Earth Orbit"}
+          </span>
+        </span>
+      </div>
+    </div>
+  );
+}
+
+export default function PHAAsteroidClassifier() {
+  const [apiBase, setApiBase] = useState("http://localhost:5000");
+  const [health, setHealth] = useState(null);
+  const [threshold, setThreshold] = useState(0.5);
+  const [autoPredict, setAutoPredict] = useState(false);
+
+  // Dataset & selection
+  const initialParsed = useMemo(() => parseCSV(SAMPLE_CSV_TEXT), []);
+  const [dataset, setDataset] = useState(() => initialParsed.rows);
+  const [totalFileRows, setTotalFileRows] = useState(() => initialParsed.totalRows);
+  const [csvFile, setCsvFile] = useState(null);
+  const [csvFileName, setCsvFileName] = useState("sample_asteroids.csv (built-in)");
+  const [selectedIdx, setSelectedIdx] = useState(0);
+  const [isCustom, setIsCustom] = useState(false);
+  const [formState, setFormState] = useState(() => initialParsed.rows[0]);
+
+  // Predictions map keyed by dataset _rowIdx
+  const [predictionsByIdx, setPredictionsByIdx] = useState({});
+  const [serverEval, setServerEval] = useState(null);
+  const [activeResult, setActiveResult] = useState(null);
+  const [history, setHistory] = useState([]);
+  const [loading, setLoading] = useState(false);
+  const [batchLoading, setBatchLoading] = useState(false);
+  const [errorMsg, setErrorMsg] = useState("");
+  const [showJson, setShowJson] = useState(false);
+
+  // Table search, filter & pagination
+  const [search, setSearch] = useState("");
+  const [filterType, setFilterType] = useState("all"); // all | neo | pred_pha
+  const [page, setPage] = useState(1);
+  const PAGE_SIZE = 10;
+
+  const fileInputRef = useRef(null);
+
+  const checkHealth = useCallback(async () => {
+    try {
+      const res = await fetch(`${apiBase}/api/health`);
+      const data = await res.json();
+      setHealth(data);
+    } catch {
+      setHealth({ express: "unreachable", ml: { reachable: false, model_loaded: false } });
+    }
+  }, [apiBase]);
+
+  const fetchHistory = useCallback(async () => {
+    try {
+      const res = await fetch(`${apiBase}/api/predictions`);
+      if (res.ok) {
+        const docs = await res.json();
+        setHistory(docs);
+      }
+    } catch {
+      // ignore when server offline
+    }
+  }, [apiBase]);
+
+  useEffect(() => {
+    checkHealth();
+    fetchHistory();
+  }, [checkHealth, fetchHistory]);
+
+  const runSinglePredict = useCallback(
+    async (asteroidObj, rowIdx = null) => {
+      setLoading(true);
+      setErrorMsg("");
+      try {
+        const payload = {
+          name: asteroidObj.name,
+          class_code: asteroidObj.class,
+          pha: asteroidObj.pha,
+          threshold,
+        };
+        for (const f of FEATURE_META) {
+          const v = asteroidObj[f.key];
+          payload[f.key] = v === "" || v === null || v === undefined ? null : Number(v);
+        }
+
+        const res = await fetch(`${apiBase}/api/predict`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          throw new Error(data.error || "Prediction request failed");
+        }
+        setActiveResult(data);
+        if (rowIdx !== null) {
+          setPredictionsByIdx((prev) => ({ ...prev, [rowIdx]: data }));
+        }
+        fetchHistory();
+      } catch (err) {
+        setErrorMsg(err.message);
+      } finally {
+        setLoading(false);
+      }
+    },
+    [apiBase, threshold, fetchHistory]
+  );
+
+  // Switch to a blank custom asteroid so dataset rows stay untouched
+  const startNewAsteroid = useCallback(() => {
+    setIsCustom(true);
+    setFormState(createCustomAsteroid());
+    setActiveResult(null);
+    setErrorMsg("");
+  }, []);
+
+  // Editing any orbital feature detaches into a Custom Asteroid instead of mutating a loaded CSV row
+  const updateFeatureField = useCallback((key, value) => {
+    setIsCustom((wasCustom) => {
+      if (!wasCustom) setActiveResult(null);
+      return true;
+    });
+    setFormState((prev) => {
+      const next = {
+        ...prev,
+        _rowIdx: null,
+        _isCustom: true,
+        pha: null,
+        name: prev._isCustom ? prev.name : "Custom Asteroid",
+        [key]: value,
+      };
+      next.class = deriveOrbitClass(next.a, next.q, next.ad);
+      return next;
+    });
+  }, []);
+
+  // Select asteroid from dataset
+  const selectAsteroid = useCallback(
+    (idx) => {
+      if (idx < 0 || idx >= dataset.length) return;
+      const item = dataset[idx];
+      setIsCustom(false);
+      setSelectedIdx(idx);
+      setFormState({ ...item });
+      const cached = predictionsByIdx[item._rowIdx];
+      if (cached) {
+        const pred = cached.probability >= threshold ? 1 : 0;
+        setActiveResult({
+          ...cached,
+          prediction: pred,
+          label: pred === 1 ? "PHA (Potentially Hazardous)" : "Non-PHA (Safe)",
+          threshold,
+        });
+      } else if (autoPredict) {
+        runSinglePredict(item, item._rowIdx);
+      } else {
+        setActiveResult(null);
+      }
+    },
+    [dataset, predictionsByIdx, threshold, autoPredict, runSinglePredict]
+  );
+
+  // Left/Right arrow keyboard shortcuts to switch asteroids
+  useEffect(() => {
+    const onKeyDown = (e) => {
+      const tag = document.activeElement?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      if (e.key === "ArrowRight") {
+        selectAsteroid(isCustom ? selectedIdx : Math.min(dataset.length - 1, selectedIdx + 1));
+      } else if (e.key === "ArrowLeft") {
+        selectAsteroid(isCustom ? selectedIdx : Math.max(0, selectedIdx - 1));
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [dataset.length, selectedIdx, isCustom, selectAsteroid]);
+
+  // Handle CSV upload (supports large NASA datasets without blocking UI)
+  const handleFileUpload = async (file) => {
+    if (!file) return;
+    setCsvFile(file);
+    setCsvFileName(file.name);
+    setErrorMsg("");
+
+    try {
+      let text;
+      let isByteSlice = false;
+      if (file.size > 15 * 1024 * 1024) {
+        isByteSlice = true;
+        const sliceText = await file.slice(0, 12 * 1024 * 1024).text();
+        const lastNewline = sliceText.lastIndexOf("\n");
+        text = lastNewline > 0 ? sliceText.slice(0, lastNewline) : sliceText;
+      } else {
+        text = await file.text();
+      }
+
+      const parsed = parseCSV(text, MAX_BROWSER_ROWS);
+      if (!parsed.rows.length) {
+        setErrorMsg("Could not find valid rows in the uploaded CSV.");
+        return;
+      }
+
+      setDataset(parsed.rows);
+      setTotalFileRows(isByteSlice ? Math.max(parsed.totalRows, parsed.rows.length) : parsed.totalRows);
+      setPredictionsByIdx({});
+      setServerEval(null);
+      setIsCustom(false);
+      setSelectedIdx(0);
+      setFormState({ ...parsed.rows[0] });
+      setActiveResult(null);
+      setPage(1);
+    } catch (err) {
+      setErrorMsg(`Failed to read CSV file: ${err.message}`);
+    }
+  };
+
+  // Batch predict all rows (sends raw CSV to Express -> FastAPI /predict-csv)
+  const handleBatchPredict = async () => {
+    setBatchLoading(true);
+    setErrorMsg("");
+    try {
+      const blob =
+        csvFile ||
+        new Blob([SAMPLE_CSV_TEXT], {
+          type: "text/csv",
+        });
+      const formData = new FormData();
+      formData.append("file", blob, csvFile ? csvFile.name : "sample_asteroids.csv");
+      formData.append("threshold", String(threshold));
+      formData.append("max_results", String(MAX_BROWSER_ROWS));
+
+      const res = await fetch(`${apiBase}/api/predict-csv`, {
+        method: "POST",
+        body: formData,
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || "Batch CSV prediction failed");
+      }
+
+      const nextMap = {};
+      (data.results || []).forEach((r) => {
+        nextMap[r.index] = {
+          probability: r.probability,
+          prediction: r.prediction,
+          label: r.prediction === 1 ? "PHA (Potentially Hazardous)" : "Non-PHA (Safe)",
+          threshold: data.threshold,
+        };
+      });
+      setPredictionsByIdx(nextMap);
+      if (typeof data.count === "number") {
+        setTotalFileRows(data.count);
+      }
+      setServerEval(data.truncated && data.evaluation ? data.evaluation : null);
+      const cur = nextMap[dataset[selectedIdx]?._rowIdx];
+      if (!isCustom && cur) setActiveResult(cur);
+    } catch (err) {
+      setErrorMsg(err.message);
+    } finally {
+      setBatchLoading(false);
+    }
+  };
+
+  const handleDownloadSample = () => {
+    const blob = new Blob([SAMPLE_CSV_TEXT], { type: "text/csv" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "sample_asteroids.csv";
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const handleClearHistory = async () => {
+    try {
+      await fetch(`${apiBase}/api/predictions`, { method: "DELETE" });
+    } catch {
+      // ignore
+    }
+    setHistory([]);
+  };
+
+  const handleReloadModel = async () => {
+    setErrorMsg("");
+    try {
+      const res = await fetch(`${apiBase}/api/reload-model`, { method: "POST" });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Could not reload model");
+      await checkHealth();
+    } catch (err) {
+      setErrorMsg(err.message);
+    }
+  };
+
+  // Live evaluation metrics recomputed whenever threshold or predictions change
+  const evalMetrics = useMemo(() => {
+    if (serverEval && Array.isArray(serverEval.pos_hist) && Array.isArray(serverEval.neg_hist)) {
+      const thBin = Math.min(999, Math.max(0, Math.round(threshold * 1000)));
+      let tp = 0;
+      let fp = 0;
+      let fn = 0;
+      let tn = 0;
+      for (let b = 0; b < 1000; b++) {
+        const pCount = serverEval.pos_hist[b] || 0;
+        const nCount = serverEval.neg_hist[b] || 0;
+        if (b >= thBin) {
+          tp += pCount;
+          fp += nCount;
+        } else {
+          fn += pCount;
+          tn += nCount;
+        }
+      }
+      return {
+        ...computeMetricsFromCounts(tp, fp, tn, fn),
+        bestF1: serverEval.best_f1 || computeBestF1FromHist(serverEval.pos_hist, serverEval.neg_hist),
+      };
+    }
+
+    let tp = 0;
+    let fp = 0;
+    let tn = 0;
+    let fn = 0;
+    const posHist = new Array(1000).fill(0);
+    const negHist = new Array(1000).fill(0);
+
+    dataset.forEach((row) => {
+      const predObj = predictionsByIdx[row._rowIdx];
+      if (!predObj || row.pha === null || row.pha === undefined) return;
+      const prob = Number(predObj.probability);
+      const actual = Number(row.pha);
+      if (!Number.isFinite(prob) || (actual !== 0 && actual !== 1)) return;
+
+      const bin = Math.min(999, Math.max(0, Math.floor(prob * 1000 + 1e-9)));
+      if (actual === 1) posHist[bin]++;
+      else negHist[bin]++;
+
+      const pred = prob >= threshold ? 1 : 0;
+      if (pred === 1 && actual === 1) tp++;
+      else if (pred === 1 && actual === 0) fp++;
+      else if (pred === 0 && actual === 0) tn++;
+      else fn++;
+    });
+
+    const metrics = computeMetricsFromCounts(tp, fp, tn, fn);
+    return {
+      ...metrics,
+      bestF1: metrics.total > 0 ? computeBestF1FromHist(posHist, negHist) : null,
+    };
+  }, [dataset, predictionsByIdx, threshold, serverEval]);
+
+  // Filtered table rows
+  const filteredRows = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return dataset.filter((row) => {
+      if (q && !`${row.name} ${row.class}`.toLowerCase().includes(q)) return false;
+      const predObj = predictionsByIdx[row._rowIdx];
+      const pred = predObj ? (predObj.probability >= threshold ? 1 : 0) : null;
+      if (filterType === "neo") return Number(row.neo) === 1;
+      if (filterType === "pred_pha") return pred === 1;
+      return true;
+    });
+  }, [dataset, search, filterType, predictionsByIdx, threshold]);
+
+  const totalPages = Math.max(1, Math.ceil(filteredRows.length / PAGE_SIZE));
+  const pagedRows = filteredRows.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE);
+
+  const displayedPred = activeResult
+    ? activeResult.probability >= threshold
+      ? 1
+      : 0
+    : null;
+
+  const stackStatuses = [
+    {
+      label: "Express",
+      dot: health?.express === "ok" ? "bg-emerald-500" : "bg-red-500",
+      textClass: health?.express === "ok" ? "text-neutral-200" : "text-red-400",
+      value: health?.express === "ok" ? "Online" : "Offline",
+    },
+    {
+      label: "Store",
+      dot: health?.express === "ok" ? "bg-emerald-500" : "bg-neutral-600",
+      textClass: "text-neutral-200",
+      value: health?.mongoConnected ? "MongoDB" : health?.express === "ok" ? "Local JSON" : "Offline",
+    },
+    {
+      label: "Model",
+      dot: health?.ml?.model_loaded
+        ? "bg-emerald-500"
+        : health?.ml?.reachable
+        ? "bg-amber-500"
+        : "bg-red-500",
+      textClass: health?.ml?.model_loaded
+        ? "text-neutral-200"
+        : health?.ml?.reachable
+        ? "text-amber-400"
+        : "text-red-400",
+      value: health?.ml?.model_loaded
+        ? `Loaded (${health.ml.model_type})`
+        : health?.ml?.reachable
+        ? "Waiting for model.pkl"
+        : "Offline",
+    },
+  ];
+
+  const isTruncatedView = totalFileRows > dataset.length;
+
+  return (
+    <div className="min-h-screen bg-black text-neutral-100">
+      {/* Top Bar */}
+      <header className="sticky top-0 z-20 border-b border-[#2a2a2a] bg-black/95 backdrop-blur-sm">
+        <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3 px-4 py-3">
+          <div>
+            <h1 className="text-sm font-semibold tracking-tight text-white">
+              PHA Asteroid Classifier
+            </h1>
+            <p className="text-xs text-neutral-400">
+              Near-Earth orbital hazard classification &amp; ephemeris
+            </p>
+          </div>
+
+          <div className="flex items-center gap-1.5">
+            <input
+              type="text"
+              value={apiBase}
+              onChange={(e) => setApiBase(e.target.value)}
+              className="w-48 rounded-[3px] border border-[#3a3a3a] bg-[#141414] px-2.5 py-1 font-mono text-xs text-neutral-100 transition hover:border-[#555555] focus:border-white focus:outline-none"
+              placeholder="http://localhost:5000"
+            />
+            <button
+              onClick={checkHealth}
+              className={`${BTN_SECONDARY_CLS} p-1.5`}
+              title="Ping Backend"
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </div>
+
+        {/* Stack Status Strip */}
+        <div className="border-t border-[#1e1e1e] bg-[#080808]">
+          <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-2 px-4 py-1.5 text-[11px]">
+            <div className="flex flex-wrap items-center gap-5 font-mono">
+              {stackStatuses.map((s) => (
+                <span key={s.label} className="flex items-center gap-1.5 text-neutral-400">
+                  <span className={`h-1.5 w-1.5 rounded-full ${s.dot}`} />
+                  {s.label}: <span className={s.textClass}>{s.value}</span>
+                </span>
+              ))}
+            </div>
+
+            <button
+              onClick={handleReloadModel}
+              className={`${BTN_SECONDARY_CLS} px-2.5 py-0.5 font-mono text-[11px]`}
+            >
+              Reload model.pkl
+            </button>
+          </div>
+        </div>
+      </header>
+
+      <main className="mx-auto max-w-7xl space-y-4 px-4 py-5">
+        {errorMsg && (
+          <div className="flex items-start gap-2.5 rounded border border-red-800/80 bg-red-950/35 p-3 text-xs text-red-200">
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-red-400" />
+            <div>
+              <p className="font-medium text-red-300">Request Error</p>
+              <p className="mt-0.5 font-mono text-red-300/85">{errorMsg}</p>
+            </div>
+          </div>
+        )}
+
+        {/* CSV Upload & Switcher Bar */}
+        <section className={`${PANEL_CLS} px-4 py-3`}>
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-2">
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept=".csv,text/csv"
+                className="hidden"
+                onChange={(e) => handleFileUpload(e.target.files?.[0])}
+              />
+              <button
+                onClick={() => fileInputRef.current?.click()}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium ${BTN_ACTION_CLS}`}
+              >
+                <Upload className="h-3.5 w-3.5" />
+                Upload CSV
+              </button>
+              <button
+                onClick={handleDownloadSample}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium ${BTN_SECONDARY_CLS}`}
+              >
+                <Download className="h-3.5 w-3.5" />
+                Sample CSV
+              </button>
+              <button
+                onClick={handleBatchPredict}
+                disabled={batchLoading}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium ${BTN_ACTION_CLS}`}
+              >
+                {batchLoading
+                  ? "Running..."
+                  : isTruncatedView
+                  ? `Predict Full CSV (${totalFileRows.toLocaleString()})`
+                  : `Predict Entire CSV (${dataset.length.toLocaleString()})`}
+              </button>
+              <div className="ml-1 flex items-center gap-1.5 font-mono text-[11px] text-neutral-400">
+                <span className="max-w-[200px] truncate text-neutral-200">{csvFileName}</span>
+                <span className="text-neutral-500">
+                  ({totalFileRows.toLocaleString()} {totalFileRows === 1 ? "row" : "rows"}
+                  {isTruncatedView ? `, showing ${dataset.length.toLocaleString()}` : ""})
+                </span>
+              </div>
+            </div>
+
+            {/* Prev / Next Asteroid Switcher + New Custom Asteroid */}
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                onClick={startNewAsteroid}
+                className={`inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium ${
+                  isCustom
+                    ? "rounded-[3px] bg-white text-black shadow-sm"
+                    : BTN_ACTION_CLS
+                }`}
+                title="Enter values for a new custom asteroid"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                New Asteroid
+              </button>
+
+              <label className="mx-1 flex cursor-pointer items-center gap-1.5 text-xs text-neutral-300 hover:text-white">
+                <input
+                  type="checkbox"
+                  checked={autoPredict}
+                  onChange={(e) => setAutoPredict(e.target.checked)}
+                  className="rounded-[2px] border-[#404040] bg-[#141414] accent-white"
+                />
+                Auto-predict
+              </label>
+
+              <button
+                onClick={() => selectAsteroid(isCustom ? selectedIdx : selectedIdx - 1)}
+                disabled={!isCustom && selectedIdx <= 0}
+                className={`${BTN_SECONDARY_CLS} p-1.5`}
+                title="Previous Asteroid (Left Arrow)"
+              >
+                <ChevronLeft className="h-3.5 w-3.5" />
+              </button>
+              <span className="min-w-[84px] text-center font-mono tabular-nums text-xs text-neutral-200">
+                {isCustom ? "Custom" : `${selectedIdx + 1} / ${dataset.length}`}
+              </span>
+              <button
+                onClick={() => selectAsteroid(isCustom ? selectedIdx : selectedIdx + 1)}
+                disabled={!isCustom && selectedIdx >= dataset.length - 1}
+                className={`${BTN_SECONDARY_CLS} p-1.5`}
+                title="Next Asteroid (Right Arrow)"
+              >
+                <ChevronRight className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </div>
+        </section>
+
+        {/* Main 2-Column Workspace */}
+        <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
+          {/* Left: Feature Inputs */}
+          <div className="space-y-4 lg:col-span-7">
+            <div className={`${PANEL_CLS} p-5`}>
+              <div className="mb-4 flex flex-wrap items-start justify-between gap-2 border-b border-[#222222] pb-3">
+                <div>
+                  <div className="flex items-center gap-2">
+                    {isCustom ? (
+                      <input
+                        type="text"
+                        value={formState.name}
+                        onChange={(e) =>
+                          setFormState((prev) => ({ ...prev, name: e.target.value }))
+                        }
+                        placeholder="Custom Asteroid Name"
+                        className="rounded-[3px] border border-[#3a3a3a] bg-[#141414] px-2.5 py-0.5 text-sm font-semibold text-white focus:border-white focus:outline-none"
+                      />
+                    ) : (
+                      <h2 className="text-base font-semibold tracking-tight text-white">
+                        {formState.name || "Selected Asteroid"}
+                      </h2>
+                    )}
+                    <span className="rounded-[2px] border border-[#363636] bg-[#141414] px-1.5 py-0.5 font-mono text-[10px] text-neutral-300">
+                      {formState.class || "UNK"}
+                    </span>
+                  </div>
+                  <p className="mt-0.5 text-xs text-neutral-400">
+                    {isCustom
+                      ? "Custom asteroid entry · does not overwrite Loaded Asteroids or Evaluation"
+                      : "Editing any parameter opens a Custom Asteroid · use Left / Right keys to step rows"}
+                  </p>
+                </div>
+                <div className="flex items-center gap-2">
+                  {isCustom ? (
+                    <span className="rounded-[3px] border border-[#4a4a4a] bg-[#1c1c1c] px-2 py-0.5 font-mono text-[11px] text-neutral-200">
+                      New / Custom
+                    </span>
+                  ) : (
+                    formState.pha !== null &&
+                    formState.pha !== undefined && (
+                      <span
+                        className={`rounded-[3px] border px-2 py-0.5 font-mono text-[11px] ${
+                          Number(formState.pha) === 1
+                            ? "border-red-800/80 bg-red-950/40 text-red-400"
+                            : "border-[#363636] bg-[#141414] text-neutral-300"
+                        }`}
+                      >
+                        Ground Truth: {Number(formState.pha) === 1 ? "PHA (1)" : "Non-PHA (0)"}
+                      </span>
+                    )
+                  )}
+                  <button
+                    onClick={() => setShowJson((v) => !v)}
+                    className={`rounded-[3px] border px-2.5 py-1 font-mono text-[11px] transition ${
+                      showJson
+                        ? "border-white bg-white font-semibold text-black"
+                        : "border-[#363636] bg-[#141414] text-neutral-300 hover:border-[#5c5c5c] hover:text-white"
+                    }`}
+                  >
+                    JSON
+                  </button>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
+                {FEATURE_META.map((f) => (
+                  <div key={f.key} className="space-y-1">
+                    <label
+                      className="flex items-center justify-between text-[11px] font-medium text-neutral-300"
+                      title={f.desc}
+                    >
+                      <span>{f.label}</span>
+                      <span className="font-mono text-[10px] text-neutral-500">{f.unit}</span>
+                    </label>
+                    {f.key === "neo" ? (
+                      <select
+                        value={Number(formState.neo) ? 1 : 0}
+                        onChange={(e) => updateFeatureField("neo", Number(e.target.value))}
+                        className={INPUT_CLS}
+                      >
+                        <option value={0}>0 — No</option>
+                        <option value={1}>1 — Yes (NEO)</option>
+                      </select>
+                    ) : (
+                      <input
+                        type="number"
+                        step={f.step}
+                        value={formState[f.key] ?? ""}
+                        placeholder="missing"
+                        onChange={(e) =>
+                          updateFeatureField(f.key, e.target.value === "" ? null : e.target.value)
+                        }
+                        className={`${INPUT_CLS} placeholder:text-neutral-600`}
+                      />
+                    )}
+                  </div>
+                ))}
+              </div>
+
+              {showJson && (
+                <pre className="mt-4 max-h-48 overflow-auto rounded-[3px] border border-[#2c2c2c] bg-[#050505] p-3 font-mono text-xs text-neutral-200">
+                  {JSON.stringify(
+                    {
+                      ...Object.fromEntries(
+                        FEATURE_META.map((f) => [
+                          f.key,
+                          formState[f.key] === null || formState[f.key] === ""
+                            ? null
+                            : Number(formState[f.key]),
+                        ])
+                      ),
+                      threshold,
+                    },
+                    null,
+                    2
+                  )}
+                </pre>
+              )}
+
+              <div className="mt-5 flex flex-wrap items-center justify-between gap-3 border-t border-[#222222] pt-4">
+                <div className="flex items-center gap-3">
+                  <label className="text-xs text-neutral-300">
+                    Threshold{" "}
+                    <span className="ml-1 font-mono tabular-nums font-semibold text-white">
+                      {threshold.toFixed(3)}
+                    </span>
+                  </label>
+                  <input
+                    type="range"
+                    min="0.01"
+                    max="0.999"
+                    step="0.001"
+                    value={threshold}
+                    onChange={(e) => setThreshold(Number(e.target.value))}
+                    className="w-36 accent-white"
+                  />
+                </div>
+
+                <button
+                  onClick={() => runSinglePredict(formState, isCustom ? null : formState._rowIdx ?? null)}
+                  disabled={loading}
+                  className="rounded-[3px] bg-white px-4 py-2 text-xs font-semibold text-black shadow-[0_1px_8px_rgba(255,255,255,0.14)] transition hover:bg-neutral-200 disabled:opacity-40"
+                >
+                  {loading ? "Running Model..." : "Predict PHA Risk"}
+                </button>
+              </div>
+            </div>
+
+            {/* Live Evaluation Metrics (when ground truth exists) */}
+            {evalMetrics.total > 0 && (
+              <div className={PANEL_CLS}>
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#222222] px-4 py-2.5">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h3 className="text-xs font-medium uppercase tracking-wider text-neutral-300">
+                      Evaluation · th={threshold.toFixed(3)} ({evalMetrics.total.toLocaleString()} scored)
+                    </h3>
+                    {evalMetrics.bestF1 &&
+                      (evalMetrics.f1 === null || evalMetrics.bestF1.f1 > evalMetrics.f1 + 0.005) && (
+                        <button
+                          onClick={() => setThreshold(evalMetrics.bestF1.threshold)}
+                          className="rounded-[2px] border border-[#4a4a4a] bg-[#1a1a1a] px-2 py-0.5 font-mono text-[10px] text-neutral-100 transition hover:border-white hover:bg-[#262626]"
+                          title="Jump to threshold with highest F1 score on this dataset"
+                        >
+                          Best F1 {(evalMetrics.bestF1.f1 * 100).toFixed(1)}% @ th={evalMetrics.bestF1.threshold.toFixed(3)}
+                        </button>
+                      )}
+                    {evalMetrics.total < dataset.length && (
+                      <button
+                        onClick={handleBatchPredict}
+                        disabled={batchLoading}
+                        className="rounded-[2px] border border-[#4a4a4a] bg-[#1a1a1a] px-2 py-0.5 font-mono text-[10px] text-neutral-200 transition hover:border-white hover:text-white disabled:opacity-40"
+                      >
+                        Score All ({totalFileRows.toLocaleString()})
+                      </button>
+                    )}
+                  </div>
+                  <span className="font-mono tabular-nums text-[11px] text-neutral-400">
+                    TP <strong className="text-white">{evalMetrics.tp.toLocaleString()}</strong> · FP{" "}
+                    <strong className="text-white">{evalMetrics.fp.toLocaleString()}</strong> · FN{" "}
+                    <strong className="text-white">{evalMetrics.fn.toLocaleString()}</strong> · TN{" "}
+                    <strong className="text-white">{evalMetrics.tn.toLocaleString()}</strong>
+                  </span>
+                </div>
+                <div className="grid grid-cols-2 divide-x divide-[#222222] sm:grid-cols-4">
+                  {[
+                    { label: "Accuracy", value: evalMetrics.accuracy },
+                    { label: "Precision (PHA)", value: evalMetrics.precision },
+                    { label: "Recall (PHA)", value: evalMetrics.recall },
+                    { label: "F1 Score", value: evalMetrics.f1 },
+                  ].map((m) => (
+                    <div key={m.label} className="p-3.5">
+                      <div className="text-[11px] text-neutral-400">{m.label}</div>
+                      <div className="mt-0.5 font-mono tabular-nums text-lg font-semibold text-white">
+                        {m.value !== null ? `${(m.value * 100).toFixed(1)}%` : "—"}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Right: Prediction Result + Orbit Visualizer */}
+          <div className="space-y-4 lg:col-span-5">
+            {/* Prediction Card */}
+            <div className={`${PANEL_CLS} p-5`}>
+              <h3 className="text-xs font-medium uppercase tracking-wider text-neutral-300">
+                Classification Verdict
+              </h3>
+              {activeResult ? (
+                <div className="mt-3 space-y-3.5">
+                  <div
+                    className={`rounded-[3px] border border-[#333333] border-l-[3px] bg-[#121212] p-4 ${
+                      displayedPred === 1 ? "border-l-red-500" : "border-l-emerald-500"
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        {displayedPred === 1 ? (
+                          <AlertTriangle className="h-4 w-4 shrink-0 text-red-400" />
+                        ) : (
+                          <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" />
+                        )}
+                        <span
+                          className={`text-sm font-semibold ${
+                            displayedPred === 1 ? "text-red-400" : "text-emerald-400"
+                          }`}
+                        >
+                          {displayedPred === 1
+                            ? "Potentially Hazardous (PHA)"
+                            : "Non-Hazardous (Safe)"}
+                        </span>
+                      </div>
+                    </div>
+                    <div className="mt-3 flex items-baseline justify-between">
+                      <span className="font-mono tabular-nums text-2xl font-semibold text-white">
+                        {(activeResult.probability * 100).toFixed(2)}%
+                      </span>
+                      <span className="font-mono tabular-nums text-[11px] text-neutral-400">
+                        Threshold {(threshold * 100).toFixed(1)}%
+                      </span>
+                    </div>
+                  </div>
+
+                  {/* Probability bar */}
+                  <div>
+                    <div className="relative h-2 w-full overflow-hidden rounded-[2px] bg-[#1d1d1d]">
+                      <div
+                        className={`h-full transition-all duration-300 ${
+                          displayedPred === 1 ? "bg-red-500" : "bg-emerald-500"
+                        }`}
+                        style={{ width: `${Math.min(100, activeResult.probability * 100)}%` }}
+                      />
+                      <div
+                        className="absolute top-0 h-full w-0.5 bg-white"
+                        style={{ left: `${threshold * 100}%` }}
+                        title={`Threshold: ${threshold}`}
+                      />
+                    </div>
+                    <div className="mt-1 flex justify-between font-mono text-[10px] text-neutral-500">
+                      <span>0%</span>
+                      <span>50%</span>
+                      <span>100%</span>
+                    </div>
+                  </div>
+                </div>
+              ) : (
+                <div className="mt-3 rounded-[3px] border border-[#2a2a2a] bg-[#121212] p-6 text-center text-xs text-neutral-400">
+                  Run <span className="font-medium text-white">Predict PHA Risk</span> or{" "}
+                  <span className="font-medium text-white">Predict Entire CSV</span> to score this object.
+                </div>
+              )}
+            </div>
+
+            {/* 2D Orbit Visualizer */}
+            <OrbitVisualizer asteroid={formState} />
+          </div>
+        </div>
+
+        {/* Paginated Asteroid Switcher Table */}
+        <section className={PANEL_CLS}>
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#222222] p-4">
+            <h3 className="text-xs font-medium uppercase tracking-wider text-neutral-300">
+              Loaded Asteroids
+            </h3>
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="relative">
+                <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-neutral-500" />
+                <input
+                  type="text"
+                  value={search}
+                  onChange={(e) => {
+                    setSearch(e.target.value);
+                    setPage(1);
+                  }}
+                  placeholder="Search name or class..."
+                  className="rounded-[3px] border border-[#3a3a3a] bg-[#141414] py-1.5 pl-8 pr-3 text-xs text-neutral-100 placeholder:text-neutral-500 transition hover:border-[#555555] focus:border-white focus:outline-none"
+                />
+              </div>
+              <div className="flex flex-wrap items-center gap-1">
+                {[
+                  { id: "all", label: "All" },
+                  { id: "neo", label: "NEO Only" },
+                  { id: "pred_pha", label: "Predicted PHA" },
+                ].map((tab) => (
+                  <button
+                    key={tab.id}
+                    onClick={() => {
+                      setFilterType(tab.id);
+                      setPage(1);
+                    }}
+                    className={`rounded-[3px] px-2.5 py-1.5 text-xs font-medium transition ${
+                      filterType === tab.id
+                        ? "bg-white text-black shadow-sm"
+                        : BTN_SECONDARY_CLS
+                    }`}
+                  >
+                    {tab.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead>
+                <tr className="border-b border-[#222222] bg-[#111111] text-[11px] font-medium uppercase tracking-wider text-neutral-400">
+                  <th className="px-4 py-2.5">#</th>
+                  <th className="px-3 py-2.5">Name</th>
+                  <th className="px-3 py-2.5">Class</th>
+                  <th className="px-3 py-2.5">NEO</th>
+                  <th className="px-3 py-2.5 text-right">H</th>
+                  <th className="px-3 py-2.5 text-right">e</th>
+                  <th className="px-3 py-2.5 text-right">a (AU)</th>
+                  <th className="px-3 py-2.5 text-right">q (AU)</th>
+                  <th className="px-3 py-2.5 text-right">Prob</th>
+                  <th className="px-4 py-2.5">Predicted</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[#1a1a1a]">
+                {pagedRows.map((row) => {
+                  const predObj = predictionsByIdx[row._rowIdx];
+                  const pred = predObj ? (predObj.probability >= threshold ? 1 : 0) : null;
+                  const isSelected = !isCustom && dataset[selectedIdx]?._rowIdx === row._rowIdx;
+
+                  return (
+                    <tr
+                      key={row._rowIdx}
+                      onClick={() => selectAsteroid(row._rowIdx)}
+                      className={`cursor-pointer transition ${
+                        isSelected
+                          ? "bg-[#1a1a1a] text-white"
+                          : "text-neutral-300 hover:bg-[#141414]"
+                      }`}
+                    >
+                      <td
+                        className={`border-l-2 px-4 py-2 font-mono tabular-nums ${
+                          isSelected
+                            ? "border-l-white text-neutral-200"
+                            : "border-l-transparent text-neutral-500"
+                        }`}
+                      >
+                        {row._rowIdx + 1}
+                      </td>
+                      <td className="px-3 py-2 font-medium text-neutral-100">{row.name}</td>
+                      <td className="px-3 py-2 font-mono text-neutral-300">{row.class}</td>
+                      <td className="px-3 py-2 font-mono tabular-nums text-neutral-300">{row.neo}</td>
+                      <td className="px-3 py-2 text-right font-mono tabular-nums">
+                        {row.H !== null ? Number(row.H).toFixed(2) : "—"}
+                      </td>
+                      <td className="px-3 py-2 text-right font-mono tabular-nums">
+                        {row.e !== null ? Number(row.e).toFixed(3) : "—"}
+                      </td>
+                      <td className="px-3 py-2 text-right font-mono tabular-nums">
+                        {row.a !== null ? Number(row.a).toFixed(3) : "—"}
+                      </td>
+                      <td className="px-3 py-2 text-right font-mono tabular-nums">
+                        {row.q !== null ? Number(row.q).toFixed(3) : "—"}
+                      </td>
+                      <td className="px-3 py-2 text-right font-mono tabular-nums text-neutral-100">
+                        {predObj ? `${(predObj.probability * 100).toFixed(1)}%` : "—"}
+                      </td>
+                      <td className="px-4 py-2 font-mono text-[11px]">
+                        {pred === null ? <span className="text-neutral-500">—</span> : <PhaBadge prediction={pred} />}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+
+          <div className="flex items-center justify-between border-t border-[#222222] px-4 py-2.5 text-xs text-neutral-400">
+            <span className="font-mono tabular-nums text-[11px]">
+              Showing {pagedRows.length} of {filteredRows.length.toLocaleString()} matching rows
+              {isTruncatedView ? ` (first ${dataset.length.toLocaleString()} previewed)` : ""}
+            </span>
+            <div className="flex items-center gap-2">
+              <button
+                onClick={() => setPage((p) => Math.max(1, p - 1))}
+                disabled={page <= 1}
+                className={`${BTN_SECONDARY_CLS} px-2.5 py-1`}
+              >
+                Prev
+              </button>
+              <span className="font-mono tabular-nums text-[11px] text-neutral-300">
+                Page {page} / {totalPages}
+              </span>
+              <button
+                onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+                disabled={page >= totalPages}
+                className={`${BTN_SECONDARY_CLS} px-2.5 py-1`}
+              >
+                Next
+              </button>
+            </div>
+          </div>
+        </section>
+
+        {/* Prediction History */}
+        <section className={`${PANEL_CLS} p-4`}>
+          <div className="mb-3 flex items-center justify-between">
+            <h3 className="text-xs font-medium uppercase tracking-wider text-neutral-300">
+              Recent Predictions (Server Log)
+            </h3>
+            {history.length > 0 && (
+              <button
+                onClick={handleClearHistory}
+                className={`${BTN_SECONDARY_CLS} inline-flex items-center gap-1 px-2.5 py-1 text-xs hover:border-red-800 hover:text-red-400`}
+              >
+                <Trash2 className="h-3 w-3" />
+                Clear
+              </button>
+            )}
+          </div>
+          {history.length === 0 ? (
+            <p className="text-xs text-neutral-500">No predictions logged yet.</p>
+          ) : (
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4">
+              {history.slice(0, 8).map((item) => (
+                <div
+                  key={item._id}
+                  className="flex items-center justify-between rounded-[3px] border border-[#2a2a2a] bg-[#121212] px-3 py-2 text-xs transition hover:border-[#404040]"
+                >
+                  <div className="truncate pr-2">
+                    <div className="truncate font-medium text-neutral-100">{item.name}</div>
+                    <div className="font-mono tabular-nums text-[11px] text-neutral-400">
+                      {(item.probability * 100).toFixed(1)}% · th={item.threshold}
+                    </div>
+                  </div>
+                  <PhaBadge prediction={item.prediction} />
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+      </main>
+    </div>
+  );
+}
