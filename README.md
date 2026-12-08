@@ -59,30 +59,22 @@ Open `http://localhost:5173` in your browser.
 
 ---
 
-## 3. Deploy (Render for Backend + GitHub Pages for Client)
+## 3. Deploy Everything on Render
 
-### A. Deploy `ml_service/` and `server/` on Render
-You can deploy using the included `render.yaml` Blueprint (or create two Web Services manually):
-
-1. **FastAPI ML Service (`ml_service/`):**
+1. **FastAPI ML Service (`ml_service/` — Web Service):**
    - **Root Directory:** `ml_service`
    - **Build Command:** `pip install -r requirements.txt`
    - **Start Command:** `uvicorn main:app --host 0.0.0.0 --port $PORT`
-2. **Express API (`server/`):**
+2. **Express API (`server/` — Web Service):**
    - **Root Directory:** `server`
    - **Build Command:** `npm install`
    - **Start Command:** `npm start`
    - **Environment Variables:**
      - `ML_SERVICE_URL` = your deployed Render ML service URL (e.g. `https://pha-ml-service.onrender.com`)
      - `MONGO_URI` = leave unset to skip MongoDB (uses local JSON store) or set a MongoDB Atlas URI.
-
-### B. Deploy `client/` on GitHub Pages (Manual — No Workflow Needed)
-1. In `client/vite.config.js`, replace `enter-repo-name` with your GitHub repository name (e.g. `"/pha-asteroid-classifier/"`).
-2. Build with your deployed Render Express URL and publish `client/dist` to a `gh-pages` branch:
-   ```bash
-   cd client
-   VITE_API_URL=https://your-express-api.onrender.com npm run build
-   npx gh-pages -d dist
-   ```
-3. In your GitHub repo, go to **Settings → Pages → Build and deployment → Source**, select **Deploy from a branch**, and pick **`gh-pages`** (`/ (root)`).
-*(If you build without `VITE_API_URL`, you can also paste your Render Express URL directly into the API input box in the app header — it saves to `localStorage`.)*
+3. **React Frontend (`client/` — Static Site):**
+   - **Root Directory:** `client`
+   - **Build Command:** `npm install && npm run build`
+   - **Publish Directory:** `dist`
+   - **Environment Variable:**
+     - `VITE_API_URL` = your deployed Render Express API URL (e.g. `https://pha-express-api.onrender.com`)
