@@ -266,47 +266,18 @@ function createCustomAsteroid() {
   };
 }
 
-function computeMetricsFromCounts(tp, fp, tn, fn) {
-  const total = tp + fp + tn + fn;
-  const precision = tp + fp > 0 ? tp / (tp + fp) : null;
-  const recall = tp + fn > 0 ? tp / (tp + fn) : null;
-  const f1 =
-    precision !== null && recall !== null
-      ? precision + recall > 0
-        ? (2 * precision * recall) / (precision + recall)
-        : 0
-      : null;
-  const accuracy = total > 0 ? (tp + tn) / total : null;
-  return { tp, fp, tn, fn, total, precision, recall, f1, accuracy };
-}
-
-function computeBestF1FromHist(posHist, negHist) {
-  const totalPos = posHist.reduce((a, b) => a + b, 0);
-  const totalNeg = negHist.reduce((a, b) => a + b, 0);
-  const total = totalPos + totalNeg;
-  if (total === 0 || totalPos === 0) return null;
-
-  let tp = 0;
-  let fp = 0;
-  let best = null;
-
-  for (let b = 999; b >= 10; b--) {
-    tp += posHist[b];
-    fp += negHist[b];
-    const p = tp + fp > 0 ? tp / (tp + fp) : 0;
-    const r = tp / totalPos;
-    const f1 = p + r > 0 ? (2 * p * r) / (p + r) : 0;
-    if (!best || f1 > best.f1) {
-      best = {
-        threshold: b / 1000,
-        f1,
-        precision: p,
-        recall: r,
-        accuracy: (tp + (totalNeg - fp)) / total,
-      };
-    }
+function buildCsvFromDataset(rows) {
+  const cols = ["name", "neo", "pha", ...FEATURE_META.filter((f) => f.key !== "neo").map((f) => f.key), "class"];
+  const escapeCell = (val) => {
+    if (val === null || val === undefined) return "";
+    const s = String(val);
+    return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+  };
+  const lines = [cols.join(",")];
+  for (const r of rows) {
+    lines.push(cols.map((c) => escapeCell(r[c])).join(","));
   }
-  return best;
+  return lines.join("\n");
 }
 
 function PhaBadge({ prediction }) {
@@ -484,7 +455,7 @@ export default function PHAAsteroidClassifier() {
 
   // Predictions map keyed by dataset _rowIdx
   const [predictionsByIdx, setPredictionsByIdx] = useState({});
-  const [serverEval, setServerEval] = useState(null);
+  const [hasDatasetEdits, setHasDatasetEdits] = useState(false);
   const [activeResult, setActiveResult] = useState(null);
   const [history, setHistory] = useState([]);
   const [loading, setLoading] = useState(false);
@@ -499,6 +470,7 @@ export default function PHAAsteroidClassifier() {
   const PAGE_SIZE = 10;
 
   const fileInputRef = useRef(null);
+  const nextRowIdRef = useRef(initialParsed.rows.length);
 
   const checkHealth = useCallback(async () => {
     setHealth(null);
@@ -571,7 +543,7 @@ export default function PHAAsteroidClassifier() {
     [resolvedApiBase, threshold, fetchHistory]
   );
 
-  // Switch to a blank custom asteroid so dataset rows stay untouched
+  // Switch to a blank custom asteroid draft
   const startNewAsteroid = useCallback(() => {
     setIsCustom(true);
     setFormState(createCustomAsteroid());
@@ -579,27 +551,94 @@ export default function PHAAsteroidClassifier() {
     setErrorMsg("");
   }, []);
 
-  // Editing any orbital feature detaches into a Custom Asteroid instead of mutating a loaded CSV row
-  const updateFeatureField = useCallback((key, value) => {
-    setIsCustom((wasCustom) => {
-      if (!wasCustom) setActiveResult(null);
-      return true;
-    });
-    setFormState((prev) => {
-      const next = {
-        ...prev,
-        _rowIdx: null,
+  // Append custom asteroid to the in-memory loaded dataset (never touches source CSV file)
+  const commitCustomToDataset = useCallback(
+    (draftObj) => {
+      const newId = nextRowIdRef.current++;
+      const newRow = {
+        ...draftObj,
+        _rowIdx: newId,
         _isCustom: true,
         pha: null,
-        name: prev._isCustom ? prev.name : "Custom Asteroid",
-        [key]: value,
+        name: String(draftObj.name || "").trim() || `Custom Asteroid #${newId + 1}`,
+        class: deriveOrbitClass(draftObj.a, draftObj.q, draftObj.ad),
       };
-      next.class = deriveOrbitClass(next.a, next.q, next.ad);
-      return next;
-    });
-  }, []);
+      const nextLen = dataset.length + 1;
+      setDataset((prev) => [...prev, newRow]);
+      setTotalFileRows((prev) => prev + 1);
+      setHasDatasetEdits(true);
+      setIsCustom(false);
+      setSelectedIdx(nextLen - 1);
+      setFormState({ ...newRow });
+      if (filterType === "all" && !search.trim()) {
+        setPage(Math.max(1, Math.ceil(nextLen / PAGE_SIZE)));
+      }
+      return newRow;
+    },
+    [dataset.length, filterType, search]
+  );
 
-  // Select asteroid from dataset
+  // Update orbital field: edits custom rows in-place, or detaches original CSV rows into a custom draft
+  const updateFeatureField = useCallback(
+    (key, value) => {
+      if (isCustom) {
+        setFormState((prev) => {
+          const next = { ...prev, [key]: value };
+          next.class = deriveOrbitClass(next.a, next.q, next.ad);
+          return next;
+        });
+        return;
+      }
+
+      if (formState._isCustom && formState._rowIdx !== null) {
+        const targetId = formState._rowIdx;
+        const nextRow = { ...formState, [key]: value };
+        nextRow.class = deriveOrbitClass(nextRow.a, nextRow.q, nextRow.ad);
+        setFormState(nextRow);
+        setDataset((prev) => prev.map((r) => (r._rowIdx === targetId ? nextRow : r)));
+        setPredictionsByIdx((prev) => {
+          if (!prev[targetId]) return prev;
+          const copy = { ...prev };
+          delete copy[targetId];
+          return copy;
+        });
+        setActiveResult(null);
+        setHasDatasetEdits(true);
+        return;
+      }
+
+      // Detach original CSV row into a new custom asteroid draft so original CSV data stays intact
+      setIsCustom(true);
+      setActiveResult(null);
+      setFormState((prev) => {
+        const next = {
+          ...prev,
+          _rowIdx: null,
+          _isCustom: true,
+          pha: null,
+          name: "Custom Asteroid",
+          [key]: value,
+        };
+        next.class = deriveOrbitClass(next.a, next.q, next.ad);
+        return next;
+      });
+    },
+    [isCustom, formState]
+  );
+
+  const updateCustomName = useCallback(
+    (newName) => {
+      setFormState((prev) => ({ ...prev, name: newName }));
+      if (!isCustom && formState._isCustom && formState._rowIdx !== null) {
+        const targetId = formState._rowIdx;
+        setDataset((prev) => prev.map((r) => (r._rowIdx === targetId ? { ...r, name: newName } : r)));
+        setHasDatasetEdits(true);
+      }
+    },
+    [isCustom, formState._isCustom, formState._rowIdx]
+  );
+
+  // Select asteroid from dataset by array index
   const selectAsteroid = useCallback(
     (idx) => {
       if (idx < 0 || idx >= dataset.length) return;
@@ -623,6 +662,139 @@ export default function PHAAsteroidClassifier() {
       }
     },
     [dataset, predictionsByIdx, threshold, autoPredict, runSinglePredict]
+  );
+
+  const selectAsteroidById = useCallback(
+    (rowId) => {
+      const idx = dataset.findIndex((r) => r._rowIdx === rowId);
+      if (idx !== -1) selectAsteroid(idx);
+    },
+    [dataset, selectAsteroid]
+  );
+
+  // Delete an asteroid from in-memory loaded dataset (does not modify original CSV)
+  const deleteAsteroid = useCallback(
+    (rowId, e) => {
+      if (e) e.stopPropagation();
+      const delIdx = dataset.findIndex((r) => r._rowIdx === rowId);
+      if (delIdx === -1) return;
+
+      const nextDataset = dataset.filter((r) => r._rowIdx !== rowId);
+      const nextPreds = { ...predictionsByIdx };
+      delete nextPreds[rowId];
+
+      setDataset(nextDataset);
+      setPredictionsByIdx(nextPreds);
+      setTotalFileRows((prev) => Math.max(0, prev - 1));
+      setHasDatasetEdits(true);
+
+      if (nextDataset.length === 0) {
+        setSelectedIdx(0);
+        setIsCustom(true);
+        setFormState(createCustomAsteroid());
+        setActiveResult(null);
+        setPage(1);
+        return;
+      }
+
+      if (!isCustom) {
+        if (delIdx === selectedIdx) {
+          const nextIdx = Math.min(delIdx, nextDataset.length - 1);
+          const nextItem = nextDataset[nextIdx];
+          setSelectedIdx(nextIdx);
+          setFormState({ ...nextItem });
+          const cached = nextPreds[nextItem._rowIdx];
+          if (cached) {
+            const pred = cached.probability >= threshold ? 1 : 0;
+            setActiveResult({
+              ...cached,
+              prediction: pred,
+              label: pred === 1 ? "PHA (Potentially Hazardous)" : "Non-PHA (Safe)",
+              threshold,
+            });
+          } else {
+            setActiveResult(null);
+          }
+        } else if (delIdx < selectedIdx) {
+          setSelectedIdx((prev) => Math.max(0, prev - 1));
+        }
+      }
+    },
+    [dataset, predictionsByIdx, isCustom, selectedIdx, threshold]
+  );
+
+  const handlePredictCurrent = useCallback(() => {
+    if (isCustom) {
+      const addedRow = commitCustomToDataset(formState);
+      runSinglePredict(addedRow, addedRow._rowIdx);
+      return;
+    }
+    runSinglePredict(formState, formState._rowIdx ?? null);
+  }, [isCustom, formState, commitCustomToDataset, runSinglePredict]);
+
+  // Autofill form, orbit, and verdict when clicking a Recent Prediction card
+  const selectHistoryItem = useCallback(
+    (item) => {
+      if (!item?.features) return;
+      const feats = item.features;
+      const restored = {
+        name: item.name || "Custom Asteroid",
+        class:
+          feats.class && feats.class !== "UNK"
+            ? feats.class
+            : deriveOrbitClass(feats.a, feats.q, feats.ad),
+        pha: item.actualPha ?? null,
+        neo: feats.neo ?? 0,
+      };
+      for (const f of FEATURE_META) {
+        if (f.key === "neo") continue;
+        const v = feats[f.key];
+        restored[f.key] = v === undefined || v === null || v === "" ? null : Number(v);
+      }
+
+      const pred = item.probability >= threshold ? 1 : 0;
+      const resultObj = {
+        probability: item.probability,
+        prediction: pred,
+        label: pred === 1 ? "PHA (Potentially Hazardous)" : "Non-PHA (Safe)",
+        threshold,
+      };
+
+      const matchIdx = dataset.findIndex((row) => {
+        if (row.name !== restored.name) return false;
+        return FEATURE_META.every((f) => {
+          const a = row[f.key];
+          const b = restored[f.key];
+          if (a === null || a === undefined || b === null || b === undefined) {
+            return (a ?? null) === (b ?? null);
+          }
+          return Math.abs(Number(a) - Number(b)) < 1e-6;
+        });
+      });
+
+      setErrorMsg("");
+      if (matchIdx !== -1) {
+        const matched = dataset[matchIdx];
+        setIsCustom(false);
+        setSelectedIdx(matchIdx);
+        setFormState({ ...matched });
+        setPredictionsByIdx((prev) => ({
+          ...prev,
+          [matched._rowIdx]: prev[matched._rowIdx] || resultObj,
+        }));
+        setActiveResult(resultObj);
+        if (filterType === "all" && !search.trim()) {
+          setPage(Math.floor(matchIdx / PAGE_SIZE) + 1);
+        }
+      } else {
+        setIsCustom(true);
+        setFormState({ ...restored, _rowIdx: null, _isCustom: true });
+        setActiveResult(resultObj);
+      }
+
+      window.scrollTo({ top: 0, behavior: "smooth" });
+    },
+    [dataset, threshold, filterType, search]
   );
 
   // Left/Right arrow keyboard shortcuts to switch asteroids
@@ -665,10 +837,11 @@ export default function PHAAsteroidClassifier() {
         return;
       }
 
+      nextRowIdRef.current = parsed.rows.length;
       setDataset(parsed.rows);
       setTotalFileRows(isByteSlice ? Math.max(parsed.totalRows, parsed.rows.length) : parsed.totalRows);
       setPredictionsByIdx({});
-      setServerEval(null);
+      setHasDatasetEdits(false);
       setIsCustom(false);
       setSelectedIdx(0);
       setFormState({ ...parsed.rows[0] });
@@ -679,16 +852,18 @@ export default function PHAAsteroidClassifier() {
     }
   };
 
-  // Batch predict all rows (sends raw CSV to Express -> FastAPI /predict-csv)
+  // Batch predict all rows (sends CSV to Express -> FastAPI /predict-csv)
   const handleBatchPredict = async () => {
+    if (dataset.length === 0) {
+      setErrorMsg("No asteroids in the loaded dataset to predict.");
+      return;
+    }
     setBatchLoading(true);
     setErrorMsg("");
     try {
-      const blob =
-        csvFile ||
-        new Blob([SAMPLE_CSV_TEXT], {
-          type: "text/csv",
-        });
+      const blob = hasDatasetEdits
+        ? new Blob([buildCsvFromDataset(dataset)], { type: "text/csv" })
+        : csvFile || new Blob([SAMPLE_CSV_TEXT], { type: "text/csv" });
       const formData = new FormData();
       formData.append("file", blob, csvFile ? csvFile.name : "sample_asteroids.csv");
       formData.append("threshold", String(threshold));
@@ -705,7 +880,9 @@ export default function PHAAsteroidClassifier() {
 
       const nextMap = {};
       (data.results || []).forEach((r) => {
-        nextMap[r.index] = {
+        const targetRow = dataset[r.index];
+        if (!targetRow) return;
+        nextMap[targetRow._rowIdx] = {
           probability: r.probability,
           prediction: r.prediction,
           label: r.prediction === 1 ? "PHA (Potentially Hazardous)" : "Non-PHA (Safe)",
@@ -716,7 +893,6 @@ export default function PHAAsteroidClassifier() {
       if (typeof data.count === "number") {
         setTotalFileRows(data.count);
       }
-      setServerEval(data.truncated && data.evaluation ? data.evaluation : null);
       const cur = nextMap[dataset[selectedIdx]?._rowIdx];
       if (!isCustom && cur) setActiveResult(cur);
     } catch (err) {
@@ -765,63 +941,6 @@ export default function PHAAsteroidClassifier() {
     }
   };
 
-  // Live evaluation metrics recomputed whenever threshold or predictions change
-  const evalMetrics = useMemo(() => {
-    if (serverEval && Array.isArray(serverEval.pos_hist) && Array.isArray(serverEval.neg_hist)) {
-      const thBin = Math.min(999, Math.max(0, Math.round(threshold * 1000)));
-      let tp = 0;
-      let fp = 0;
-      let fn = 0;
-      let tn = 0;
-      for (let b = 0; b < 1000; b++) {
-        const pCount = serverEval.pos_hist[b] || 0;
-        const nCount = serverEval.neg_hist[b] || 0;
-        if (b >= thBin) {
-          tp += pCount;
-          fp += nCount;
-        } else {
-          fn += pCount;
-          tn += nCount;
-        }
-      }
-      return {
-        ...computeMetricsFromCounts(tp, fp, tn, fn),
-        bestF1: serverEval.best_f1 || computeBestF1FromHist(serverEval.pos_hist, serverEval.neg_hist),
-      };
-    }
-
-    let tp = 0;
-    let fp = 0;
-    let tn = 0;
-    let fn = 0;
-    const posHist = new Array(1000).fill(0);
-    const negHist = new Array(1000).fill(0);
-
-    dataset.forEach((row) => {
-      const predObj = predictionsByIdx[row._rowIdx];
-      if (!predObj || row.pha === null || row.pha === undefined) return;
-      const prob = Number(predObj.probability);
-      const actual = Number(row.pha);
-      if (!Number.isFinite(prob) || (actual !== 0 && actual !== 1)) return;
-
-      const bin = Math.min(999, Math.max(0, Math.floor(prob * 1000 + 1e-9)));
-      if (actual === 1) posHist[bin]++;
-      else negHist[bin]++;
-
-      const pred = prob >= threshold ? 1 : 0;
-      if (pred === 1 && actual === 1) tp++;
-      else if (pred === 1 && actual === 0) fp++;
-      else if (pred === 0 && actual === 0) tn++;
-      else fn++;
-    });
-
-    const metrics = computeMetricsFromCounts(tp, fp, tn, fn);
-    return {
-      ...metrics,
-      bestF1: metrics.total > 0 ? computeBestF1FromHist(posHist, negHist) : null,
-    };
-  }, [dataset, predictionsByIdx, threshold, serverEval]);
-
   // Filtered table rows
   const filteredRows = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -836,7 +955,8 @@ export default function PHAAsteroidClassifier() {
   }, [dataset, search, filterType, predictionsByIdx, threshold]);
 
   const totalPages = Math.max(1, Math.ceil(filteredRows.length / PAGE_SIZE));
-  const pagedRows = filteredRows.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE);
+  const safePage = Math.min(page, totalPages);
+  const pagedRows = filteredRows.slice((safePage - 1) * PAGE_SIZE, safePage * PAGE_SIZE);
 
   const displayedPred = activeResult
     ? activeResult.probability >= threshold
@@ -1013,7 +1133,7 @@ export default function PHAAsteroidClassifier() {
               >
                 {batchLoading
                   ? "Running..."
-                  : isTruncatedView
+                  : isTruncatedView && !hasDatasetEdits
                   ? `Predict Full CSV (${totalFileRows.toLocaleString()})`
                   : `Predict Entire CSV (${dataset.length.toLocaleString()})`}
               </button>
@@ -1082,13 +1202,11 @@ export default function PHAAsteroidClassifier() {
               <div className="mb-4 flex flex-wrap items-start justify-between gap-2 border-b border-[#222222] pb-3">
                 <div>
                   <div className="flex items-center gap-2">
-                    {isCustom ? (
+                    {isCustom || formState._isCustom ? (
                       <input
                         type="text"
                         value={formState.name}
-                        onChange={(e) =>
-                          setFormState((prev) => ({ ...prev, name: e.target.value }))
-                        }
+                        onChange={(e) => updateCustomName(e.target.value)}
                         placeholder="Custom Asteroid Name"
                         className="rounded-[3px] border border-[#3a3a3a] bg-[#141414] px-2.5 py-0.5 text-sm font-semibold text-white focus:border-white focus:outline-none"
                       />
@@ -1103,28 +1221,17 @@ export default function PHAAsteroidClassifier() {
                   </div>
                   <p className="mt-0.5 text-xs text-neutral-400">
                     {isCustom
-                      ? "Custom asteroid entry · does not overwrite Loaded Asteroids or Evaluation"
-                      : "Editing any parameter opens a Custom Asteroid · use Left / Right keys to step rows"}
+                      ? "New custom asteroid · click Add to Dataset or Predict PHA Risk to add it to Loaded Asteroids"
+                      : formState._isCustom
+                      ? "Custom asteroid in loaded dataset · edits update this loaded row only"
+                      : "Editing any parameter creates a new Custom Asteroid · use Left / Right keys to step rows"}
                   </p>
                 </div>
                 <div className="flex items-center gap-2">
-                  {isCustom ? (
+                  {(isCustom || formState._isCustom) && (
                     <span className="rounded-[3px] border border-[#4a4a4a] bg-[#1c1c1c] px-2 py-0.5 font-mono text-[11px] text-neutral-200">
-                      New / Custom
+                      {isCustom ? "New Custom" : "Custom"}
                     </span>
-                  ) : (
-                    formState.pha !== null &&
-                    formState.pha !== undefined && (
-                      <span
-                        className={`rounded-[3px] border px-2 py-0.5 font-mono text-[11px] ${
-                          Number(formState.pha) === 1
-                            ? "border-red-800/80 bg-red-950/40 text-red-400"
-                            : "border-[#363636] bg-[#141414] text-neutral-300"
-                        }`}
-                      >
-                        Ground Truth: {Number(formState.pha) === 1 ? "PHA (1)" : "Non-PHA (0)"}
-                      </span>
-                    )
                   )}
                   <button
                     onClick={() => setShowJson((v) => !v)}
@@ -1213,68 +1320,25 @@ export default function PHAAsteroidClassifier() {
                   />
                 </div>
 
-                <button
-                  onClick={() => runSinglePredict(formState, isCustom ? null : formState._rowIdx ?? null)}
-                  disabled={loading}
-                  className="rounded-[3px] bg-white px-4 py-2 text-xs font-semibold text-black shadow-[0_1px_8px_rgba(255,255,255,0.14)] transition hover:bg-neutral-200 disabled:opacity-40"
-                >
-                  {loading ? "Running Model..." : "Predict PHA Risk"}
-                </button>
+                <div className="flex flex-wrap items-center gap-2">
+                  {isCustom && (
+                    <button
+                      onClick={() => commitCustomToDataset(formState)}
+                      className={`px-3.5 py-2 text-xs font-medium ${BTN_ACTION_CLS}`}
+                    >
+                      Add to Dataset
+                    </button>
+                  )}
+                  <button
+                    onClick={handlePredictCurrent}
+                    disabled={loading}
+                    className="rounded-[3px] bg-white px-4 py-2 text-xs font-semibold text-black shadow-[0_1px_8px_rgba(255,255,255,0.14)] transition hover:bg-neutral-200 disabled:opacity-40"
+                  >
+                    {loading ? "Running Model..." : isCustom ? "Add & Predict PHA Risk" : "Predict PHA Risk"}
+                  </button>
+                </div>
               </div>
             </div>
-
-            {/* Live Evaluation Metrics (when ground truth exists) */}
-            {evalMetrics.total > 0 && (
-              <div className={PANEL_CLS}>
-                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#222222] px-4 py-2.5">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <h3 className="text-xs font-medium uppercase tracking-wider text-neutral-300">
-                      Evaluation · th={threshold.toFixed(3)} ({evalMetrics.total.toLocaleString()} scored)
-                    </h3>
-                    {evalMetrics.bestF1 &&
-                      (evalMetrics.f1 === null || evalMetrics.bestF1.f1 > evalMetrics.f1 + 0.005) && (
-                        <button
-                          onClick={() => setThreshold(evalMetrics.bestF1.threshold)}
-                          className="rounded-[2px] border border-[#4a4a4a] bg-[#1a1a1a] px-2 py-0.5 font-mono text-[10px] text-neutral-100 transition hover:border-white hover:bg-[#262626]"
-                          title="Jump to threshold with highest F1 score on this dataset"
-                        >
-                          Best F1 {(evalMetrics.bestF1.f1 * 100).toFixed(1)}% @ th={evalMetrics.bestF1.threshold.toFixed(3)}
-                        </button>
-                      )}
-                    {evalMetrics.total < dataset.length && (
-                      <button
-                        onClick={handleBatchPredict}
-                        disabled={batchLoading}
-                        className="rounded-[2px] border border-[#4a4a4a] bg-[#1a1a1a] px-2 py-0.5 font-mono text-[10px] text-neutral-200 transition hover:border-white hover:text-white disabled:opacity-40"
-                      >
-                        Score All ({totalFileRows.toLocaleString()})
-                      </button>
-                    )}
-                  </div>
-                  <span className="font-mono tabular-nums text-[11px] text-neutral-400">
-                    TP <strong className="text-white">{evalMetrics.tp.toLocaleString()}</strong> · FP{" "}
-                    <strong className="text-white">{evalMetrics.fp.toLocaleString()}</strong> · FN{" "}
-                    <strong className="text-white">{evalMetrics.fn.toLocaleString()}</strong> · TN{" "}
-                    <strong className="text-white">{evalMetrics.tn.toLocaleString()}</strong>
-                  </span>
-                </div>
-                <div className="grid grid-cols-2 divide-x divide-[#222222] sm:grid-cols-4">
-                  {[
-                    { label: "Accuracy", value: evalMetrics.accuracy },
-                    { label: "Precision (PHA)", value: evalMetrics.precision },
-                    { label: "Recall (PHA)", value: evalMetrics.recall },
-                    { label: "F1 Score", value: evalMetrics.f1 },
-                  ].map((m) => (
-                    <div key={m.label} className="p-3.5">
-                      <div className="text-[11px] text-neutral-400">{m.label}</div>
-                      <div className="mt-0.5 font-mono tabular-nums text-lg font-semibold text-white">
-                        {m.value !== null ? `${(m.value * 100).toFixed(1)}%` : "—"}
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            )}
           </div>
 
           {/* Right: Prediction Result + Orbit Visualizer */}
@@ -1412,11 +1476,21 @@ export default function PHAAsteroidClassifier() {
                   <th className="px-3 py-2.5 text-right">a (AU)</th>
                   <th className="px-3 py-2.5 text-right">q (AU)</th>
                   <th className="px-3 py-2.5 text-right">Prob</th>
-                  <th className="px-4 py-2.5">Predicted</th>
+                  <th className="px-3 py-2.5">Predicted</th>
+                  <th className="px-4 py-2.5 text-right">Delete</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-[#1a1a1a]">
-                {pagedRows.map((row) => {
+                {pagedRows.length === 0 ? (
+                  <tr>
+                    <td colSpan={11} className="px-4 py-8 text-center text-xs text-neutral-500">
+                      {dataset.length === 0
+                        ? "No asteroids in loaded dataset. Click New Asteroid or Upload CSV."
+                        : "No loaded asteroids match the current search or filter."}
+                    </td>
+                  </tr>
+                ) : (
+                  pagedRows.map((row) => {
                   const predObj = predictionsByIdx[row._rowIdx];
                   const pred = predObj ? (predObj.probability >= threshold ? 1 : 0) : null;
                   const isSelected = !isCustom && dataset[selectedIdx]?._rowIdx === row._rowIdx;
@@ -1424,7 +1498,7 @@ export default function PHAAsteroidClassifier() {
                   return (
                     <tr
                       key={row._rowIdx}
-                      onClick={() => selectAsteroid(row._rowIdx)}
+                      onClick={() => selectAsteroidById(row._rowIdx)}
                       className={`cursor-pointer transition ${
                         isSelected
                           ? "bg-[#1a1a1a] text-white"
@@ -1440,7 +1514,16 @@ export default function PHAAsteroidClassifier() {
                       >
                         {row._rowIdx + 1}
                       </td>
-                      <td className="px-3 py-2 font-medium text-neutral-100">{row.name}</td>
+                      <td className="px-3 py-2 font-medium text-neutral-100">
+                        <span className="inline-flex items-center gap-1.5">
+                          <span>{row.name}</span>
+                          {row._isCustom && (
+                            <span className="rounded-[2px] border border-[#444444] bg-[#1b1b1b] px-1 py-px font-mono text-[9px] uppercase text-neutral-300">
+                              Custom
+                            </span>
+                          )}
+                        </span>
+                      </td>
                       <td className="px-3 py-2 font-mono text-neutral-300">{row.class}</td>
                       <td className="px-3 py-2 font-mono tabular-nums text-neutral-300">{row.neo}</td>
                       <td className="px-3 py-2 text-right font-mono tabular-nums">
@@ -1458,12 +1541,22 @@ export default function PHAAsteroidClassifier() {
                       <td className="px-3 py-2 text-right font-mono tabular-nums text-neutral-100">
                         {predObj ? `${(predObj.probability * 100).toFixed(1)}%` : "—"}
                       </td>
-                      <td className="px-4 py-2 font-mono text-[11px]">
+                      <td className="px-3 py-2 font-mono text-[11px]">
                         {pred === null ? <span className="text-neutral-500">—</span> : <PhaBadge prediction={pred} />}
+                      </td>
+                      <td className="px-4 py-2 text-right">
+                        <button
+                          onClick={(e) => deleteAsteroid(row._rowIdx, e)}
+                          className="inline-flex items-center justify-center rounded-[3px] border border-[#333333] bg-[#141414] p-1 text-neutral-400 transition hover:border-red-800 hover:bg-red-950/40 hover:text-red-400"
+                          title="Remove from loaded dataset (does not modify original CSV)"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
                       </td>
                     </tr>
                   );
-                })}
+                })
+                )}
               </tbody>
             </table>
           </div>
@@ -1475,18 +1568,18 @@ export default function PHAAsteroidClassifier() {
             </span>
             <div className="flex items-center gap-2">
               <button
-                onClick={() => setPage((p) => Math.max(1, p - 1))}
-                disabled={page <= 1}
+                onClick={() => setPage((p) => Math.max(1, safePage - 1))}
+                disabled={safePage <= 1}
                 className={`${BTN_SECONDARY_CLS} px-2.5 py-1`}
               >
                 Prev
               </button>
               <span className="font-mono tabular-nums text-[11px] text-neutral-300">
-                Page {page} / {totalPages}
+                Page {safePage} / {totalPages}
               </span>
               <button
-                onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
-                disabled={page >= totalPages}
+                onClick={() => setPage((p) => Math.min(totalPages, safePage + 1))}
+                disabled={safePage >= totalPages}
                 className={`${BTN_SECONDARY_CLS} px-2.5 py-1`}
               >
                 Next
@@ -1516,9 +1609,12 @@ export default function PHAAsteroidClassifier() {
           ) : (
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4">
               {history.slice(0, 8).map((item) => (
-                <div
+                <button
+                  type="button"
                   key={item._id}
-                  className="flex items-center justify-between rounded-[3px] border border-[#2a2a2a] bg-[#121212] px-3 py-2 text-xs transition hover:border-[#404040]"
+                  onClick={() => selectHistoryItem(item)}
+                  title="Click to load asteroid parameters and verdict"
+                  className="flex w-full cursor-pointer items-center justify-between rounded-[3px] border border-[#2a2a2a] bg-[#121212] px-3 py-2 text-left text-xs transition hover:border-[#5c5c5c] hover:bg-[#191919]"
                 >
                   <div className="truncate pr-2">
                     <div className="truncate font-medium text-neutral-100">{item.name}</div>
@@ -1527,7 +1623,7 @@ export default function PHAAsteroidClassifier() {
                     </div>
                   </div>
                   <PhaBadge prediction={item.prediction} />
-                </div>
+                </button>
               ))}
             </div>
           )}
