@@ -123,11 +123,42 @@ app.get("/", (_req, res) => {
   });
 });
 
+function isTransientMlError(err) {
+  const code = err?.code;
+  const status = err?.response?.status;
+  return (
+    code === "ECONNREFUSED" ||
+    code === "ECONNRESET" ||
+    code === "ECONNABORTED" ||
+    code === "ETIMEDOUT" ||
+    status === 502 ||
+    status === 503 ||
+    status === 504
+  );
+}
+
+async function withMlRetry(fn, retries = 2, delayMs = 2500) {
+  let lastErr;
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    try {
+      return await fn();
+    } catch (err) {
+      lastErr = err;
+      if (attempt < retries && isTransientMlError(err)) {
+        await new Promise((r) => setTimeout(r, delayMs));
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw lastErr;
+}
+
 // Health check (Express + Store + FastAPI model status)
 app.get("/api/health", async (_req, res) => {
   let mlStatus = { reachable: false, model_loaded: false };
   try {
-    const { data } = await axios.get(`${ML_SERVICE_URL}/health`, { timeout: 20000 });
+    const { data } = await axios.get(`${ML_SERVICE_URL}/health`, { timeout: 8000 });
     mlStatus = { reachable: true, ...data };
   } catch (err) {
     mlStatus = {
@@ -149,7 +180,9 @@ app.get("/api/health", async (_req, res) => {
 // Trigger FastAPI model reload after dropping a new .pkl into ml_service/models/
 app.post("/api/reload-model", async (_req, res) => {
   try {
-    const { data } = await axios.post(`${ML_SERVICE_URL}/reload-model`, {}, { timeout: 30000 });
+    const { data } = await withMlRetry(() =>
+      axios.post(`${ML_SERVICE_URL}/reload-model`, {}, { timeout: 30000 })
+    );
     res.json(data);
   } catch (err) {
     const status = err.response?.status || 502;
@@ -163,9 +196,9 @@ app.post("/api/reload-model", async (_req, res) => {
 app.post("/api/predict", async (req, res) => {
   try {
     const payload = req.body;
-    const { data } = await axios.post(`${ML_SERVICE_URL}/predict`, payload, {
-      timeout: 60000,
-    });
+    const { data } = await withMlRetry(() =>
+      axios.post(`${ML_SERVICE_URL}/predict`, payload, { timeout: 60000 })
+    );
 
     const record = {
       name: payload.name || "Custom Asteroid",
@@ -217,21 +250,22 @@ app.post("/api/predict-csv", upload.single("file"), async (req, res) => {
       return res.status(400).json({ error: "No CSV file uploaded under field 'file'." });
     }
 
-    const form = new FormData();
-    form.append("file", req.file.buffer, {
-      filename: req.file.originalname || "asteroids.csv",
-      contentType: "text/csv",
-    });
-    form.append("threshold", String(req.body.threshold ?? 0.5));
-    if (req.body.max_results !== undefined) {
-      form.append("max_results", String(req.body.max_results));
-    }
-
-    const { data } = await axios.post(`${ML_SERVICE_URL}/predict-csv`, form, {
-      headers: form.getHeaders(),
-      maxContentLength: Infinity,
-      maxBodyLength: Infinity,
-      timeout: 300000,
+    const { data } = await withMlRetry(() => {
+      const form = new FormData();
+      form.append("file", req.file.buffer, {
+        filename: req.file.originalname || "asteroids.csv",
+        contentType: "text/csv",
+      });
+      form.append("threshold", String(req.body.threshold ?? 0.5));
+      if (req.body.max_results !== undefined) {
+        form.append("max_results", String(req.body.max_results));
+      }
+      return axios.post(`${ML_SERVICE_URL}/predict-csv`, form, {
+        headers: form.getHeaders(),
+        maxContentLength: Infinity,
+        maxBodyLength: Infinity,
+        timeout: 300000,
+      });
     });
 
     return res.json(data);
@@ -280,4 +314,6 @@ app.use((err, _req, res, next) => {
 app.listen(PORT, "0.0.0.0", () => {
   console.log(`[Express] PHA Asteroid API running on http://0.0.0.0:${PORT}`);
   console.log(`[Express] Forwarding ML requests to ${ML_SERVICE_URL}`);
+  // Wake ML service in background so cold-starting services warm up immediately
+  axios.get(`${ML_SERVICE_URL}/health`, { timeout: 25000 }).catch(() => {});
 });

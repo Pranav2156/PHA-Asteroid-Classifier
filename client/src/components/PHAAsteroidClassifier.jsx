@@ -471,17 +471,9 @@ export default function PHAAsteroidClassifier() {
 
   const fileInputRef = useRef(null);
   const nextRowIdRef = useRef(initialParsed.rows.length);
-
-  const checkHealth = useCallback(async () => {
-    setHealth(null);
-    try {
-      const res = await fetch(`${resolvedApiBase}/api/health`);
-      const data = await res.json();
-      setHealth(data);
-    } catch {
-      setHealth({ express: "unreachable", ml: { reachable: false, model_loaded: false } });
-    }
-  }, [resolvedApiBase]);
+  const [startupRetries, setStartupRetries] = useState(0);
+  const isCheckingHealthRef = useRef(false);
+  const wasExpressOnlineRef = useRef(false);
 
   const fetchHistory = useCallback(async () => {
     try {
@@ -495,10 +487,69 @@ export default function PHAAsteroidClassifier() {
     }
   }, [resolvedApiBase]);
 
+  const checkHealth = useCallback(
+    async ({ silent = false } = {}) => {
+      if (isCheckingHealthRef.current) return;
+      isCheckingHealthRef.current = true;
+      if (!silent) {
+        setHealth(null);
+        setStartupRetries(0);
+      }
+      try {
+        const res = await fetch(`${resolvedApiBase}/api/health`);
+        const data = await res.json();
+        setHealth(data);
+        if (data?.express === "ok" && !wasExpressOnlineRef.current) {
+          wasExpressOnlineRef.current = true;
+          fetchHistory();
+        } else if (data?.express !== "ok") {
+          wasExpressOnlineRef.current = false;
+        }
+      } catch {
+        wasExpressOnlineRef.current = false;
+        setHealth({ express: "unreachable", ml: { reachable: false, model_loaded: false } });
+      } finally {
+        isCheckingHealthRef.current = false;
+      }
+    },
+    [resolvedApiBase, fetchHistory]
+  );
+
   useEffect(() => {
+    wasExpressOnlineRef.current = false;
     checkHealth();
     fetchHistory();
   }, [checkHealth, fetchHistory]);
+
+  const isStackReady = Boolean(health?.express === "ok" && health?.ml?.model_loaded);
+  const isWaitingForStartup = health !== null && !isStackReady && startupRetries < 20;
+
+  // Auto-poll health if Express starts before ml_service (or while Render services wake up)
+  useEffect(() => {
+    if (health === null || isStackReady) return;
+    let cancelled = false;
+    const delayMs = startupRetries < 20 ? 3000 : 10000;
+    const timer = window.setTimeout(() => {
+      if (cancelled || document.hidden) return;
+      setStartupRetries((n) => n + 1);
+      checkHealth({ silent: true });
+    }, delayMs);
+
+    const onWakeFocus = () => {
+      if (!cancelled && !document.hidden) {
+        checkHealth({ silent: true });
+      }
+    };
+    window.addEventListener("focus", onWakeFocus);
+    document.addEventListener("visibilitychange", onWakeFocus);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+      window.removeEventListener("focus", onWakeFocus);
+      document.removeEventListener("visibilitychange", onWakeFocus);
+    };
+  }, [health, isStackReady, startupRetries, checkHealth]);
 
   const runSinglePredict = useCallback(
     async (asteroidObj, rowIdx = null) => {
@@ -972,14 +1023,25 @@ export default function PHAAsteroidClassifier() {
           ? "bg-neutral-500 animate-pulse"
           : health.express === "ok"
           ? "bg-emerald-500"
+          : isWaitingForStartup
+          ? "bg-amber-500 animate-pulse"
           : "bg-red-500",
       textClass:
         health === null
           ? "text-neutral-400"
           : health.express === "ok"
           ? "text-neutral-200"
+          : isWaitingForStartup
+          ? "text-amber-400"
           : "text-red-400",
-      value: health === null ? "Checking..." : health.express === "ok" ? "Online" : "Offline",
+      value:
+        health === null
+          ? "Checking..."
+          : health.express === "ok"
+          ? "Online"
+          : isWaitingForStartup
+          ? "Waking Express..."
+          : "Offline",
     },
     {
       label: "Store",
@@ -1001,15 +1063,15 @@ export default function PHAAsteroidClassifier() {
           ? "bg-neutral-500 animate-pulse"
           : health.ml?.model_loaded
           ? "bg-emerald-500"
-          : health.ml?.reachable
-          ? "bg-amber-500"
+          : health.ml?.reachable || isWaitingForStartup
+          ? "bg-amber-500 animate-pulse"
           : "bg-red-500",
       textClass:
         health === null
           ? "text-neutral-400"
           : health.ml?.model_loaded
           ? "text-neutral-200"
-          : health.ml?.reachable
+          : health.ml?.reachable || isWaitingForStartup
           ? "text-amber-400"
           : "text-red-400",
       value:
@@ -1019,6 +1081,10 @@ export default function PHAAsteroidClassifier() {
           ? `Loaded (${health.ml.model_type})`
           : health.ml?.reachable
           ? "Waiting for model.pkl"
+          : health.express === "ok" && isWaitingForStartup
+          ? "Starting ML..."
+          : isWaitingForStartup
+          ? "Waiting..."
           : "Offline",
     },
   ];
