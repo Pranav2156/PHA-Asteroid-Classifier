@@ -10,10 +10,19 @@ const multer = require("multer");
 const FormData = require("form-data");
 const Prediction = require("./models/Prediction");
 
+function normalizeServiceUrl(rawUrl, fallback) {
+  const trimmed = (rawUrl || fallback || "").trim().replace(/\/+$/, "");
+  if (!trimmed) return fallback;
+  if (/^https?:\/\//i.test(trimmed)) return trimmed;
+  return /^(127\.0\.0\.1|localhost)(:|\/|$)/i.test(trimmed)
+    ? `http://${trimmed}`
+    : `https://${trimmed}`;
+}
+
 const app = express();
 const PORT = process.env.PORT || 5000;
 const MONGO_URI = (process.env.MONGO_URI || "").trim();
-const ML_SERVICE_URL = process.env.ML_SERVICE_URL || "http://127.0.0.1:8000";
+const ML_SERVICE_URL = normalizeServiceUrl(process.env.ML_SERVICE_URL, "http://127.0.0.1:8000");
 
 const DATA_DIR = path.join(__dirname, "data");
 const LOCAL_HISTORY_FILE = path.join(DATA_DIR, "predictions.json");
@@ -106,11 +115,19 @@ function toNullableNum(val) {
   return Number.isFinite(n) ? n : null;
 }
 
+app.get("/", (_req, res) => {
+  res.json({
+    service: "pha-asteroid-server",
+    status: "ok",
+    health: "/api/health",
+  });
+});
+
 // Health check (Express + Store + FastAPI model status)
 app.get("/api/health", async (_req, res) => {
   let mlStatus = { reachable: false, model_loaded: false };
   try {
-    const { data } = await axios.get(`${ML_SERVICE_URL}/health`, { timeout: 2500 });
+    const { data } = await axios.get(`${ML_SERVICE_URL}/health`, { timeout: 20000 });
     mlStatus = { reachable: true, ...data };
   } catch (err) {
     mlStatus = {
@@ -132,7 +149,7 @@ app.get("/api/health", async (_req, res) => {
 // Trigger FastAPI model reload after dropping a new .pkl into ml_service/models/
 app.post("/api/reload-model", async (_req, res) => {
   try {
-    const { data } = await axios.post(`${ML_SERVICE_URL}/reload-model`, {}, { timeout: 5000 });
+    const { data } = await axios.post(`${ML_SERVICE_URL}/reload-model`, {}, { timeout: 30000 });
     res.json(data);
   } catch (err) {
     const status = err.response?.status || 502;
@@ -147,7 +164,7 @@ app.post("/api/predict", async (req, res) => {
   try {
     const payload = req.body;
     const { data } = await axios.post(`${ML_SERVICE_URL}/predict`, payload, {
-      timeout: 15000,
+      timeout: 60000,
     });
 
     const record = {
@@ -260,7 +277,7 @@ app.use((err, _req, res, next) => {
   return next(err);
 });
 
-app.listen(PORT, () => {
-  console.log(`[Express] PHA Asteroid API running on http://localhost:${PORT}`);
+app.listen(PORT, "0.0.0.0", () => {
+  console.log(`[Express] PHA Asteroid API running on http://0.0.0.0:${PORT}`);
   console.log(`[Express] Forwarding ML requests to ${ML_SERVICE_URL}`);
 });

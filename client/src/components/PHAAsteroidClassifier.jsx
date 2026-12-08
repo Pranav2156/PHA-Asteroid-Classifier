@@ -15,6 +15,30 @@ import {
 } from "lucide-react";
 
 const MAX_BROWSER_ROWS = 25000;
+const ENV_API_URL = (import.meta.env.VITE_API_URL || "").trim();
+const API_STORAGE_KEY = "pha_api_base";
+
+function normalizeApiUrl(rawUrl) {
+  const trimmed = String(rawUrl || "").trim().replace(/\/+$/, "");
+  if (!trimmed) return "http://localhost:5000";
+  if (/^https?:\/\//i.test(trimmed)) return trimmed;
+  return /^(127\.0\.0\.1|localhost)(:|\/|$)/i.test(trimmed)
+    ? `http://${trimmed}`
+    : `https://${trimmed}`;
+}
+
+function getInitialApiBase() {
+  if (ENV_API_URL && !ENV_API_URL.includes("enter-your-server-url")) {
+    return normalizeApiUrl(ENV_API_URL);
+  }
+  try {
+    const saved = window.localStorage.getItem(API_STORAGE_KEY);
+    if (saved) return saved;
+  } catch {
+    // ignore storage access issues
+  }
+  return "http://localhost:5000";
+}
 
 const FEATURE_META = [
   { key: "neo", label: "NEO Flag", unit: "0 / 1", step: "1", desc: "Near-Earth Object (1 = Yes, 0 = No)" },
@@ -442,7 +466,8 @@ function OrbitVisualizer({ asteroid }) {
 }
 
 export default function PHAAsteroidClassifier() {
-  const [apiBase, setApiBase] = useState("http://localhost:5000");
+  const [apiBase, setApiBase] = useState(getInitialApiBase);
+  const resolvedApiBase = useMemo(() => normalizeApiUrl(apiBase), [apiBase]);
   const [health, setHealth] = useState(null);
   const [threshold, setThreshold] = useState(0.5);
   const [autoPredict, setAutoPredict] = useState(false);
@@ -476,18 +501,19 @@ export default function PHAAsteroidClassifier() {
   const fileInputRef = useRef(null);
 
   const checkHealth = useCallback(async () => {
+    setHealth(null);
     try {
-      const res = await fetch(`${apiBase}/api/health`);
+      const res = await fetch(`${resolvedApiBase}/api/health`);
       const data = await res.json();
       setHealth(data);
     } catch {
       setHealth({ express: "unreachable", ml: { reachable: false, model_loaded: false } });
     }
-  }, [apiBase]);
+  }, [resolvedApiBase]);
 
   const fetchHistory = useCallback(async () => {
     try {
-      const res = await fetch(`${apiBase}/api/predictions`);
+      const res = await fetch(`${resolvedApiBase}/api/predictions`);
       if (res.ok) {
         const docs = await res.json();
         setHistory(docs);
@@ -495,7 +521,7 @@ export default function PHAAsteroidClassifier() {
     } catch {
       // ignore when server offline
     }
-  }, [apiBase]);
+  }, [resolvedApiBase]);
 
   useEffect(() => {
     checkHealth();
@@ -518,7 +544,7 @@ export default function PHAAsteroidClassifier() {
           payload[f.key] = v === "" || v === null || v === undefined ? null : Number(v);
         }
 
-        const res = await fetch(`${apiBase}/api/predict`, {
+        const res = await fetch(`${resolvedApiBase}/api/predict`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(payload),
@@ -533,12 +559,16 @@ export default function PHAAsteroidClassifier() {
         }
         fetchHistory();
       } catch (err) {
-        setErrorMsg(err.message);
+        setErrorMsg(
+          err.message === "Failed to fetch"
+            ? `Cannot reach backend at ${resolvedApiBase} (Render free services may take ~30s to wake up).`
+            : err.message
+        );
       } finally {
         setLoading(false);
       }
     },
-    [apiBase, threshold, fetchHistory]
+    [resolvedApiBase, threshold, fetchHistory]
   );
 
   // Switch to a blank custom asteroid so dataset rows stay untouched
@@ -664,7 +694,7 @@ export default function PHAAsteroidClassifier() {
       formData.append("threshold", String(threshold));
       formData.append("max_results", String(MAX_BROWSER_ROWS));
 
-      const res = await fetch(`${apiBase}/api/predict-csv`, {
+      const res = await fetch(`${resolvedApiBase}/api/predict-csv`, {
         method: "POST",
         body: formData,
       });
@@ -690,7 +720,11 @@ export default function PHAAsteroidClassifier() {
       const cur = nextMap[dataset[selectedIdx]?._rowIdx];
       if (!isCustom && cur) setActiveResult(cur);
     } catch (err) {
-      setErrorMsg(err.message);
+      setErrorMsg(
+        err.message === "Failed to fetch"
+          ? `Cannot reach backend at ${resolvedApiBase} (Render free services may take ~30s to wake up).`
+          : err.message
+      );
     } finally {
       setBatchLoading(false);
     }
@@ -708,7 +742,7 @@ export default function PHAAsteroidClassifier() {
 
   const handleClearHistory = async () => {
     try {
-      await fetch(`${apiBase}/api/predictions`, { method: "DELETE" });
+      await fetch(`${resolvedApiBase}/api/predictions`, { method: "DELETE" });
     } catch {
       // ignore
     }
@@ -718,12 +752,16 @@ export default function PHAAsteroidClassifier() {
   const handleReloadModel = async () => {
     setErrorMsg("");
     try {
-      const res = await fetch(`${apiBase}/api/reload-model`, { method: "POST" });
+      const res = await fetch(`${resolvedApiBase}/api/reload-model`, { method: "POST" });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "Could not reload model");
       await checkHealth();
     } catch (err) {
-      setErrorMsg(err.message);
+      setErrorMsg(
+        err.message === "Failed to fetch"
+          ? `Cannot reach backend at ${resolvedApiBase} (Render free services may take ~30s to wake up).`
+          : err.message
+      );
     }
   };
 
@@ -809,33 +847,59 @@ export default function PHAAsteroidClassifier() {
   const stackStatuses = [
     {
       label: "Express",
-      dot: health?.express === "ok" ? "bg-emerald-500" : "bg-red-500",
-      textClass: health?.express === "ok" ? "text-neutral-200" : "text-red-400",
-      value: health?.express === "ok" ? "Online" : "Offline",
+      dot:
+        health === null
+          ? "bg-neutral-500 animate-pulse"
+          : health.express === "ok"
+          ? "bg-emerald-500"
+          : "bg-red-500",
+      textClass:
+        health === null
+          ? "text-neutral-400"
+          : health.express === "ok"
+          ? "text-neutral-200"
+          : "text-red-400",
+      value: health === null ? "Checking..." : health.express === "ok" ? "Online" : "Offline",
     },
     {
       label: "Store",
       dot: health?.express === "ok" ? "bg-emerald-500" : "bg-neutral-600",
       textClass: "text-neutral-200",
-      value: health?.mongoConnected ? "MongoDB" : health?.express === "ok" ? "Local JSON" : "Offline",
+      value:
+        health === null
+          ? "..."
+          : health.mongoConnected
+          ? "MongoDB"
+          : health.express === "ok"
+          ? "Local JSON"
+          : "Offline",
     },
     {
       label: "Model",
-      dot: health?.ml?.model_loaded
-        ? "bg-emerald-500"
-        : health?.ml?.reachable
-        ? "bg-amber-500"
-        : "bg-red-500",
-      textClass: health?.ml?.model_loaded
-        ? "text-neutral-200"
-        : health?.ml?.reachable
-        ? "text-amber-400"
-        : "text-red-400",
-      value: health?.ml?.model_loaded
-        ? `Loaded (${health.ml.model_type})`
-        : health?.ml?.reachable
-        ? "Waiting for model.pkl"
-        : "Offline",
+      dot:
+        health === null
+          ? "bg-neutral-500 animate-pulse"
+          : health.ml?.model_loaded
+          ? "bg-emerald-500"
+          : health.ml?.reachable
+          ? "bg-amber-500"
+          : "bg-red-500",
+      textClass:
+        health === null
+          ? "text-neutral-400"
+          : health.ml?.model_loaded
+          ? "text-neutral-200"
+          : health.ml?.reachable
+          ? "text-amber-400"
+          : "text-red-400",
+      value:
+        health === null
+          ? "Checking..."
+          : health.ml?.model_loaded
+          ? `Loaded (${health.ml.model_type})`
+          : health.ml?.reachable
+          ? "Waiting for model.pkl"
+          : "Offline",
     },
   ];
 
@@ -859,12 +923,23 @@ export default function PHAAsteroidClassifier() {
             <input
               type="text"
               value={apiBase}
-              onChange={(e) => setApiBase(e.target.value)}
-              className="w-48 rounded-[3px] border border-[#3a3a3a] bg-[#141414] px-2.5 py-1 font-mono text-xs text-neutral-100 transition hover:border-[#555555] focus:border-white focus:outline-none"
-              placeholder="http://localhost:5000"
+              onChange={(e) => {
+                const val = e.target.value;
+                setApiBase(val);
+                try {
+                  window.localStorage.setItem(API_STORAGE_KEY, val);
+                } catch {
+                  // ignore
+                }
+              }}
+              className="w-52 rounded-[3px] border border-[#3a3a3a] bg-[#141414] px-2.5 py-1 font-mono text-xs text-neutral-100 transition hover:border-[#555555] focus:border-white focus:outline-none sm:w-64"
+              placeholder="https://your-server.onrender.com"
             />
             <button
-              onClick={checkHealth}
+              onClick={() => {
+                checkHealth();
+                fetchHistory();
+              }}
               className={`${BTN_SECONDARY_CLS} p-1.5`}
               title="Ping Backend"
             >

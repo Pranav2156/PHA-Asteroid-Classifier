@@ -344,6 +344,16 @@ class AsteroidPayload(BaseModel):
     threshold: float = 0.5
 
 
+@app.get("/")
+def root() -> Dict[str, Any]:
+    return {
+        "service": "pha-asteroid-ml",
+        "status": "ok",
+        "model_loaded": model is not None,
+        "health": "/health",
+    }
+
+
 @app.get("/health")
 def health() -> Dict[str, Any]:
     return {
