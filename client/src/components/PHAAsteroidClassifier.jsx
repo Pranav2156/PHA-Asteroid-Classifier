@@ -13,6 +13,12 @@ import {
   ZoomOut,
   Plus,
 } from "lucide-react";
+import {
+  EDITABLE_ORBITAL_KEYS,
+  DERIVED_ORBITAL_KEYS,
+  computeDerivedOrbitalFields,
+  applyDerivedFieldsAndDetectDiffs,
+} from "../utils/orbital";
 
 const MAX_BROWSER_ROWS = 25000;
 const ENV_API_URL = (import.meta.env.VITE_API_URL || "").trim();
@@ -40,25 +46,30 @@ function getInitialApiBase() {
   return "http://localhost:5000";
 }
 
+const EDITABLE_SET = new Set(EDITABLE_ORBITAL_KEYS);
+const DERIVED_SET = new Set(DERIVED_ORBITAL_KEYS);
+
 const FEATURE_META = [
-  { key: "neo", label: "NEO Flag", unit: "0 / 1", step: "1", desc: "Near-Earth Object (1 = Yes, 0 = No)" },
   { key: "H", label: "Absolute Mag (H)", unit: "mag", step: "0.01", desc: "Lower H means larger/brighter asteroid" },
-  { key: "e", label: "Eccentricity (e)", unit: "0–1", step: "0.0001", desc: "0 = circle, closer to 1 = elongated" },
   { key: "a", label: "Semi-Major Axis (a)", unit: "AU", step: "0.0001", desc: "Mean distance from the Sun" },
-  { key: "q", label: "Perihelion (q)", unit: "AU", step: "0.0001", desc: "Closest approach to the Sun" },
+  { key: "e", label: "Eccentricity (e)", unit: "0–1", step: "0.0001", desc: "0 = circle, closer to 1 = elongated" },
   { key: "i", label: "Inclination (i)", unit: "deg", step: "0.001", desc: "Tilt relative to ecliptic plane" },
   { key: "om", label: "Asc. Node (om)", unit: "deg", step: "0.001", desc: "Longitude of ascending node" },
   { key: "w", label: "Arg. Perihelion (w)", unit: "deg", step: "0.001", desc: "Orientation of ellipse in orbital plane" },
   { key: "ma", label: "Mean Anomaly (ma)", unit: "deg", step: "0.001", desc: "Position along orbit at epoch" },
-  { key: "ad", label: "Aphelion (ad)", unit: "AU", step: "0.0001", desc: "Farthest distance from the Sun" },
-  { key: "n", label: "Mean Motion (n)", unit: "deg/d", step: "0.0001", desc: "Angular speed around the Sun" },
-  { key: "per", label: "Orbital Period (per)", unit: "days", step: "0.1", desc: "Time for one full solar orbit" },
+  { key: "neo", label: "NEO Flag", unit: "q < 1.3", step: "1", desc: "Near-Earth Object (1 if q < 1.3 AU, else 0)" },
+  { key: "q", label: "Perihelion (q)", unit: "AU", step: "0.0001", desc: "Closest approach to the Sun: a*(1-e)" },
+  { key: "ad", label: "Aphelion (ad)", unit: "AU", step: "0.0001", desc: "Farthest distance from the Sun: a*(1+e)" },
+  { key: "n", label: "Mean Motion (n)", unit: "deg/d", step: "0.0001", desc: "Angular speed around the Sun: 360/per" },
+  { key: "per", label: "Orbital Period (per)", unit: "days", step: "0.1", desc: "Time for one full solar orbit: 365.25636*a^1.5" },
 ];
 
 const PANEL_CLS =
   "rounded border border-[#2d2d2d] bg-[#0b0b0b] shadow-[inset_0_1px_0_0_rgba(255,255,255,0.05)]";
 const INPUT_CLS =
   "w-full rounded-[3px] border border-[#3a3a3a] bg-[#141414] px-2.5 py-1.5 font-mono tabular-nums text-sm text-neutral-100 transition hover:border-[#555555] focus:border-white focus:bg-[#191919] focus:outline-none";
+const READONLY_INPUT_CLS =
+  "w-full cursor-not-allowed rounded-[3px] border border-[#262626] bg-[#0e0e0e] px-2.5 py-1.5 font-mono tabular-nums text-sm text-neutral-400 focus:outline-none";
 const BTN_SECONDARY_CLS =
   "rounded-[3px] border border-[#363636] bg-[#141414] text-neutral-200 transition hover:border-[#5c5c5c] hover:bg-[#202020] hover:text-white disabled:opacity-35";
 const BTN_ACTION_CLS =
@@ -131,7 +142,9 @@ function parseNullableFloat(val) {
 function parseCSV(text, maxRows = MAX_BROWSER_ROWS) {
   const cleanText = text.replace(/^\uFEFF/, "");
   const lines = cleanText.split(/\r?\n/);
-  if (lines.length < 2) return { rows: [], totalRows: 0, truncated: false };
+  if (lines.length < 2) {
+    return { rows: [], totalRows: 0, truncated: false, warning: "", missingColumns: [] };
+  }
 
   let headerIdx = -1;
   let headers = [];
@@ -145,7 +158,7 @@ function parseCSV(text, maxRows = MAX_BROWSER_ROWS) {
     }
   }
   if (headerIdx === -1 || headers.length === 0) {
-    return { rows: [], totalRows: 0, truncated: false };
+    return { rows: [], totalRows: 0, truncated: false, warning: "", missingColumns: [] };
   }
 
   // Map exact column names + lowercase fallback for NASA/custom headers
@@ -163,6 +176,11 @@ function parseCSV(text, maxRows = MAX_BROWSER_ROWS) {
     return lowerIndex.get(name.toLowerCase()) ?? -1;
   };
 
+  const missingColumns = EDITABLE_ORBITAL_KEYS.filter((k) => colIdx(k) < 0);
+  if (missingColumns.length > 0) {
+    return { rows: [], totalRows: 0, truncated: false, warning: "", missingColumns };
+  }
+
   const idxName = colIdx("name");
   const idxFullName = colIdx("full_name");
   const idxPdes = colIdx("pdes");
@@ -171,9 +189,14 @@ function parseCSV(text, maxRows = MAX_BROWSER_ROWS) {
   const idxClass = colIdx("class");
   const idxPha = colIdx("pha");
   const idxNeo = colIdx("neo");
-  const featureCols = FEATURE_META.filter((f) => f.key !== "neo").map((f) => [f.key, colIdx(f.key)]);
+  const idxQ = colIdx("q");
+  const idxAd = colIdx("ad");
+  const idxN = colIdx("n");
+  const idxPer = colIdx("per");
+  const editableCols = EDITABLE_ORBITAL_KEYS.map((key) => [key, colIdx(key)]);
 
   const parsedRows = [];
+  const diffNotices = [];
   let totalRows = 0;
 
   for (let i = headerIdx + 1; i < lines.length; i++) {
@@ -200,70 +223,78 @@ function parseCSV(text, maxRows = MAX_BROWSER_ROWS) {
       getCell(idxId) ||
       `Asteroid #${rowIdx + 1}`;
 
-    const obj = {
+    const baseObj = {
       _rowIdx: rowIdx,
       name: displayName,
-      class: getCell(idxClass) || "UNK",
       pha: parseBin(getCell(idxPha)),
-      neo: parseBin(getCell(idxNeo)) ?? 0,
     };
 
-    for (const [key, cIdx] of featureCols) {
-      obj[key] = parseNullableFloat(getCell(cIdx));
+    for (const [key, cIdx] of editableCols) {
+      baseObj[key] = parseNullableFloat(getCell(cIdx));
     }
-    parsedRows.push(obj);
+
+    const providedRaw = {
+      neo: idxNeo >= 0 ? parseBin(getCell(idxNeo)) : null,
+      q: idxQ >= 0 ? parseNullableFloat(getCell(idxQ)) : null,
+      ad: idxAd >= 0 ? parseNullableFloat(getCell(idxAd)) : null,
+      n: idxN >= 0 ? parseNullableFloat(getCell(idxN)) : null,
+      per: idxPer >= 0 ? parseNullableFloat(getCell(idxPer)) : null,
+      class: idxClass >= 0 ? getCell(idxClass) || null : null,
+    };
+
+    const { row: normalizedRow, diffs } = applyDerivedFieldsAndDetectDiffs(baseObj, providedRaw);
+    if (diffs.length > 0) {
+      diffNotices.push(`Row ${rowIdx + 1} (${displayName}): ${diffs.join(", ")}`);
+    }
+    parsedRows.push(normalizedRow);
+  }
+
+  let warning = "";
+  if (diffNotices.length > 0) {
+    const preview = diffNotices.slice(0, 3).join("; ");
+    const extra = diffNotices.length > 3 ? ` (+${diffNotices.length - 3} more)` : "";
+    warning = `Recomputed derived fields from (a, e) on ${diffNotices.length} row(s) whose CSV values differed noticeably: ${preview}${extra}`;
   }
 
   return {
     rows: parsedRows,
     totalRows,
     truncated: totalRows > parsedRows.length,
+    warning,
+    missingColumns: [],
   };
 }
 
-function deriveOrbitClass(aVal, qVal, adVal) {
-  const a = Number(aVal);
-  const q = Number(qVal);
-  const ad = Number(adVal);
-  if (!Number.isFinite(a) || !Number.isFinite(q) || !Number.isFinite(ad)) return "UNK";
-  if (aVal === null || qVal === null || adVal === null || aVal === "" || qVal === "" || adVal === "") {
-    return "UNK";
-  }
-  if (q < 1.3) {
-    if (a < 1.0 && ad < 0.983) return "IEO";
-    if (a < 1.0 && ad >= 0.983) return "ATE";
-    if (a >= 1.0 && q < 1.017) return "APO";
-    return "AMO";
-  }
-  if (a < 2.0 && q > 1.666) return "IMB";
-  if (a >= 2.0 && a <= 3.2 && q > 1.666) return "MBA";
-  if (a > 3.2 && a < 5.0) return "OMB";
-  if (a >= 5.0 && a <= 5.4) return "TJN";
-  if (a > 30.1) return "TNO";
-  if (a > 5.4) return "CEN";
-  return "MCA";
+function withDerivedFields(row) {
+  return {
+    ...row,
+    ...computeDerivedOrbitalFields(row.a, row.e),
+  };
+}
+
+function formatDerivedDisplay(key, val) {
+  if (val === null || val === undefined || val === "") return "";
+  const num = Number(val);
+  if (!Number.isFinite(num)) return "";
+  if (key === "neo") return num === 1 ? "1 — Yes (NEO)" : "0 — No";
+  if (key === "per") return num.toFixed(2);
+  return num.toFixed(6);
 }
 
 function createCustomAsteroid() {
-  return {
+  return withDerivedFields({
     _rowIdx: null,
     _isCustom: true,
     name: "Custom Asteroid",
-    class: "UNK",
     pha: null,
-    neo: 1,
     H: null,
     e: null,
     a: null,
-    q: null,
     i: null,
     om: null,
     w: null,
     ma: null,
-    ad: null,
-    n: null,
-    per: null,
-  };
+  });
 }
 
 function buildCsvFromDataset(rows) {
@@ -461,6 +492,7 @@ export default function PHAAsteroidClassifier() {
   const [loading, setLoading] = useState(false);
   const [batchLoading, setBatchLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState("");
+  const [csvWarning, setCsvWarning] = useState(() => initialParsed.warning || "");
   const [showJson, setShowJson] = useState(false);
 
   // Table search, filter & pagination
@@ -606,14 +638,13 @@ export default function PHAAsteroidClassifier() {
   const commitCustomToDataset = useCallback(
     (draftObj) => {
       const newId = nextRowIdRef.current++;
-      const newRow = {
+      const newRow = withDerivedFields({
         ...draftObj,
         _rowIdx: newId,
         _isCustom: true,
         pha: null,
         name: String(draftObj.name || "").trim() || `Custom Asteroid #${newId + 1}`,
-        class: deriveOrbitClass(draftObj.a, draftObj.q, draftObj.ad),
-      };
+      });
       const nextLen = dataset.length + 1;
       setDataset((prev) => [...prev, newRow]);
       setTotalFileRows((prev) => prev + 1);
@@ -632,19 +663,16 @@ export default function PHAAsteroidClassifier() {
   // Update orbital field: edits custom rows in-place, or detaches original CSV rows into a custom draft
   const updateFeatureField = useCallback(
     (key, value) => {
+      if (!EDITABLE_SET.has(key)) return;
+
       if (isCustom) {
-        setFormState((prev) => {
-          const next = { ...prev, [key]: value };
-          next.class = deriveOrbitClass(next.a, next.q, next.ad);
-          return next;
-        });
+        setFormState((prev) => withDerivedFields({ ...prev, [key]: value }));
         return;
       }
 
       if (formState._isCustom && formState._rowIdx !== null) {
         const targetId = formState._rowIdx;
-        const nextRow = { ...formState, [key]: value };
-        nextRow.class = deriveOrbitClass(nextRow.a, nextRow.q, nextRow.ad);
+        const nextRow = withDerivedFields({ ...formState, [key]: value });
         setFormState(nextRow);
         setDataset((prev) => prev.map((r) => (r._rowIdx === targetId ? nextRow : r)));
         setPredictionsByIdx((prev) => {
@@ -661,18 +689,16 @@ export default function PHAAsteroidClassifier() {
       // Detach original CSV row into a new custom asteroid draft so original CSV data stays intact
       setIsCustom(true);
       setActiveResult(null);
-      setFormState((prev) => {
-        const next = {
+      setFormState((prev) =>
+        withDerivedFields({
           ...prev,
           _rowIdx: null,
           _isCustom: true,
           pha: null,
           name: "Custom Asteroid",
           [key]: value,
-        };
-        next.class = deriveOrbitClass(next.a, next.q, next.ad);
-        return next;
-      });
+        })
+      );
     },
     [isCustom, formState]
   );
@@ -788,20 +814,15 @@ export default function PHAAsteroidClassifier() {
     (item) => {
       if (!item?.features) return;
       const feats = item.features;
-      const restored = {
+      const baseRestored = {
         name: item.name || "Custom Asteroid",
-        class:
-          feats.class && feats.class !== "UNK"
-            ? feats.class
-            : deriveOrbitClass(feats.a, feats.q, feats.ad),
         pha: item.actualPha ?? null,
-        neo: feats.neo ?? 0,
       };
-      for (const f of FEATURE_META) {
-        if (f.key === "neo") continue;
-        const v = feats[f.key];
-        restored[f.key] = v === undefined || v === null || v === "" ? null : Number(v);
+      for (const f of EDITABLE_ORBITAL_KEYS) {
+        const v = feats[f];
+        baseRestored[f] = v === undefined || v === null || v === "" ? null : Number(v);
       }
+      const restored = withDerivedFields(baseRestored);
 
       const pred = item.probability >= threshold ? 1 : 0;
       const resultObj = {
@@ -869,6 +890,7 @@ export default function PHAAsteroidClassifier() {
     setCsvFile(file);
     setCsvFileName(file.name);
     setErrorMsg("");
+    setCsvWarning("");
 
     try {
       let text;
@@ -883,6 +905,12 @@ export default function PHAAsteroidClassifier() {
       }
 
       const parsed = parseCSV(text, MAX_BROWSER_ROWS);
+      if (parsed.missingColumns?.length > 0) {
+        setErrorMsg(
+          `Uploaded CSV is missing required column(s): ${parsed.missingColumns.join(", ")}. Required: ${EDITABLE_ORBITAL_KEYS.join(", ")}.`
+        );
+        return;
+      }
       if (!parsed.rows.length) {
         setErrorMsg("Could not find valid rows in the uploaded CSV.");
         return;
@@ -898,6 +926,7 @@ export default function PHAAsteroidClassifier() {
       setFormState({ ...parsed.rows[0] });
       setActiveResult(null);
       setPage(1);
+      setCsvWarning(parsed.warning || "");
     } catch (err) {
       setErrorMsg(`Failed to read CSV file: ${err.message}`);
     }
@@ -943,6 +972,9 @@ export default function PHAAsteroidClassifier() {
       setPredictionsByIdx(nextMap);
       if (typeof data.count === "number") {
         setTotalFileRows(data.count);
+      }
+      if (Array.isArray(data.warnings) && data.warnings.length > 0) {
+        setCsvWarning(data.warnings.join(" "));
       }
       const cur = nextMap[dataset[selectedIdx]?._rowIdx];
       if (!isCustom && cur) setActiveResult(cur);
@@ -1167,6 +1199,25 @@ export default function PHAAsteroidClassifier() {
           </div>
         )}
 
+        {csvWarning && (
+          <div className="flex items-start justify-between gap-2.5 rounded border border-amber-700/70 bg-amber-950/30 p-3 text-xs text-amber-200">
+            <div className="flex items-start gap-2.5">
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
+              <div>
+                <p className="font-medium text-amber-300">Derived Fields Notice (Non-Blocking)</p>
+                <p className="mt-0.5 font-mono text-amber-200/85">{csvWarning}</p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setCsvWarning("")}
+              className="shrink-0 rounded-[2px] border border-amber-700/60 px-1.5 py-0.5 font-mono text-[10px] text-amber-300 transition hover:border-amber-500 hover:text-white"
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
+
         {/* CSV Upload & Switcher Bar */}
         <section className={`${PANEL_CLS} px-4 py-3`}>
           <div className="flex flex-wrap items-center justify-between gap-3">
@@ -1281,8 +1332,11 @@ export default function PHAAsteroidClassifier() {
                         {formState.name || "Selected Asteroid"}
                       </h2>
                     )}
-                    <span className="rounded-[2px] border border-[#363636] bg-[#141414] px-1.5 py-0.5 font-mono text-[10px] text-neutral-300">
-                      {formState.class || "UNK"}
+                    <span
+                      className="rounded-[2px] border border-[#363636] bg-[#141414] px-1.5 py-0.5 font-mono text-[10px] text-neutral-300"
+                      title="JPL SBDB orbit class (automatically computed from a, e, q, ad)"
+                    >
+                      {formState.class || "UNK"} · auto
                     </span>
                   </div>
                   <p className="mt-0.5 text-xs text-neutral-400">
@@ -1313,38 +1367,50 @@ export default function PHAAsteroidClassifier() {
               </div>
 
               <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
-                {FEATURE_META.map((f) => (
-                  <div key={f.key} className="space-y-1">
-                    <label
-                      className="flex items-center justify-between text-[11px] font-medium text-neutral-300"
-                      title={f.desc}
-                    >
-                      <span>{f.label}</span>
-                      <span className="font-mono text-[10px] text-neutral-500">{f.unit}</span>
-                    </label>
-                    {f.key === "neo" ? (
-                      <select
-                        value={Number(formState.neo) ? 1 : 0}
-                        onChange={(e) => updateFeatureField("neo", Number(e.target.value))}
-                        className={INPUT_CLS}
+                {FEATURE_META.map((f) => {
+                  const isDerived = DERIVED_SET.has(f.key);
+                  const rawVal = formState[f.key];
+                  return (
+                    <div key={f.key} className="space-y-1">
+                      <label
+                        className="flex items-center justify-between text-[11px] font-medium text-neutral-300"
+                        title={isDerived ? `${f.desc} (auto-computed from a and e)` : f.desc}
                       >
-                        <option value={0}>0 — No</option>
-                        <option value={1}>1 — Yes (NEO)</option>
-                      </select>
-                    ) : (
-                      <input
-                        type="number"
-                        step={f.step}
-                        value={formState[f.key] ?? ""}
-                        placeholder="missing"
-                        onChange={(e) =>
-                          updateFeatureField(f.key, e.target.value === "" ? null : e.target.value)
-                        }
-                        className={`${INPUT_CLS} placeholder:text-neutral-600`}
-                      />
-                    )}
-                  </div>
-                ))}
+                        <span className="flex items-center gap-1.5">
+                          <span>{f.label}</span>
+                          {isDerived && (
+                            <span className="rounded-[2px] border border-[#303030] bg-[#161616] px-1 py-px font-mono text-[9px] uppercase tracking-wider text-neutral-400">
+                              auto
+                            </span>
+                          )}
+                        </span>
+                        <span className="font-mono text-[10px] text-neutral-500">{f.unit}</span>
+                      </label>
+                      {isDerived ? (
+                        <input
+                          type="text"
+                          readOnly
+                          tabIndex={-1}
+                          value={formatDerivedDisplay(f.key, rawVal)}
+                          placeholder="auto"
+                          title="Automatically computed from a and e (read-only)"
+                          className={`${READONLY_INPUT_CLS} placeholder:text-neutral-600`}
+                        />
+                      ) : (
+                        <input
+                          type="number"
+                          step={f.step}
+                          value={rawVal ?? ""}
+                          placeholder="missing"
+                          onChange={(e) =>
+                            updateFeatureField(f.key, e.target.value === "" ? null : e.target.value)
+                          }
+                          className={`${INPUT_CLS} placeholder:text-neutral-600`}
+                        />
+                      )}
+                    </div>
+                  );
+                })}
               </div>
 
               {showJson && (
@@ -1591,7 +1657,9 @@ export default function PHAAsteroidClassifier() {
                         </span>
                       </td>
                       <td className="px-3 py-2 font-mono text-neutral-300">{row.class}</td>
-                      <td className="px-3 py-2 font-mono tabular-nums text-neutral-300">{row.neo}</td>
+                      <td className="px-3 py-2 font-mono tabular-nums text-neutral-300">
+                        {row.neo !== null && row.neo !== undefined ? row.neo : "—"}
+                      </td>
                       <td className="px-3 py-2 text-right font-mono tabular-nums">
                         {row.H !== null ? Number(row.H).toFixed(2) : "—"}
                       </td>

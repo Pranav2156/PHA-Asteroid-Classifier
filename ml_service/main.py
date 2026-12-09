@@ -11,6 +11,11 @@ from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
+try:
+    from orbital import REQUIRED_INPUT_FEATURES, apply_derived_fields_df
+except ImportError:
+    from .orbital import REQUIRED_INPUT_FEATURES, apply_derived_fields_df
+
 app = FastAPI(title="PHA Asteroid Classifier ML Service", version="1.1.0")
 
 app.add_middleware(
@@ -153,54 +158,22 @@ def canonicalize_columns(df: pd.DataFrame) -> pd.DataFrame:
     return work
 
 
-def derive_orbit_class_series(df: pd.DataFrame) -> pd.Series:
-    """Derive JPL small-body orbit class from (a, q, ad) when class is missing/NaN."""
-    a = pd.to_numeric(df["a"], errors="coerce") if "a" in df.columns else pd.Series(np.nan, index=df.index)
-    q = pd.to_numeric(df["q"], errors="coerce") if "q" in df.columns else pd.Series(np.nan, index=df.index)
-    ad = pd.to_numeric(df["ad"], errors="coerce") if "ad" in df.columns else pd.Series(np.nan, index=df.index)
-
-    valid = a.notna() & q.notna() & ad.notna()
-    conditions = [
-        valid & (q < 1.3) & (a < 1.0) & (ad < 0.983),
-        valid & (q < 1.3) & (a < 1.0) & (ad >= 0.983),
-        valid & (q < 1.3) & (a >= 1.0) & (q < 1.017),
-        valid & (q < 1.3),
-        valid & (a < 2.0) & (q > 1.666),
-        valid & (a >= 2.0) & (a <= 3.2) & (q > 1.666),
-        valid & (a > 3.2) & (a < 5.0),
-        valid & (a >= 5.0) & (a <= 5.4),
-        valid & (a > 30.1),
-        valid & (a > 5.4),
-        valid,
-    ]
-    choices = ["IEO", "ATE", "APO", "AMO", "IMB", "MBA", "OMB", "TJN", "TNO", "CEN", "MCA"]
-    return pd.Series(np.select(conditions, choices, default="UNK"), index=df.index, dtype="object")
-
-
-def prepare_dataframe(df: pd.DataFrame) -> pd.DataFrame:
-    """Align incoming DataFrame columns to what the pickled model expects."""
+def prepare_dataframe(df: pd.DataFrame) -> tuple[pd.DataFrame, List[str]]:
+    """
+    Validate required input columns (H, a, e, i, om, w, ma), recompute derived
+    fields (q, ad, per, n, neo, class) from (a, e), and align columns to model.
+    """
     expected = get_expected_features()
     work = canonicalize_columns(df)
 
-    if "neo" in work.columns:
-        work["neo"] = normalize_binary_series(work["neo"])
-
-    required_numeric = [c for c in expected if c != "class"]
-    missing = [c for c in required_numeric if c not in work.columns]
+    missing = [c for c in REQUIRED_INPUT_FEATURES if c not in work.columns]
     if missing:
         raise HTTPException(
             status_code=400,
-            detail=f"Missing required feature columns for model: {missing}. Required orbital features: {required_numeric}",
+            detail=f"Missing required CSV/input columns: {missing}. Required: {REQUIRED_INPUT_FEATURES}",
         )
 
-    if "class" in expected:
-        derived = derive_orbit_class_series(work)
-        if "class" not in work.columns:
-            work["class"] = derived
-        else:
-            cls_str = work["class"].astype(str).str.strip()
-            is_missing_cls = work["class"].isna() | cls_str.isin(["", "nan", "NaN", "None", "null", "UNK"])
-            work["class"] = cls_str.where(~is_missing_cls, derived)
+    work, derived_warnings = apply_derived_fields_df(work, normalize_binary_series)
 
     X = work[expected].copy()
     for col in X.columns:
@@ -209,7 +182,7 @@ def prepare_dataframe(df: pd.DataFrame) -> pd.DataFrame:
         else:
             X[col] = X[col].fillna("UNK").astype(str)
 
-    return X
+    return X, derived_warnings
 
 
 def run_inference(X: pd.DataFrame, threshold: float) -> tuple[np.ndarray, np.ndarray]:
@@ -381,7 +354,7 @@ def predict_single(payload: AsteroidPayload) -> Dict[str, Any]:
         row["class"] = str(class_code).strip()
 
     df = pd.DataFrame([row])
-    X = prepare_dataframe(df)
+    X, derived_warnings = prepare_dataframe(df)
     probs, preds = run_inference(X, threshold)
 
     prob = float(probs[0])
@@ -392,6 +365,7 @@ def predict_single(payload: AsteroidPayload) -> Dict[str, Any]:
         "probability": round(prob, 6),
         "threshold": threshold,
         "features_used": get_expected_features(),
+        "warnings": derived_warnings,
     }
 
 
@@ -415,7 +389,7 @@ async def predict_csv(
     if len(df.columns) == 0:
         raise HTTPException(
             status_code=400,
-            detail="Uploaded CSV does not contain any recognized orbital columns (neo, H, e, a, q, i, om, w, ma, ad, n, per).",
+            detail="Uploaded CSV does not contain any recognized orbital columns (H, a, e, i, om, w, ma).",
         )
     if df.empty:
         raise HTTPException(status_code=400, detail="Uploaded CSV has no rows.")
@@ -425,7 +399,7 @@ async def predict_csv(
     if df.empty:
         raise HTTPException(status_code=400, detail="Uploaded CSV has no non-empty rows.")
 
-    X = prepare_dataframe(df)
+    X, derived_warnings = prepare_dataframe(df)
     probs, preds = run_inference(X, float(threshold))
 
     actual_series = normalize_binary_series(df["pha"]) if "pha" in df.columns else None
@@ -463,6 +437,7 @@ async def predict_csv(
         "threshold": float(threshold),
         "pha_detected": int(np.sum(preds == 1)),
         "features_used": get_expected_features(),
+        "warnings": derived_warnings,
         "evaluation": evaluation,
         "results": results,
     }
