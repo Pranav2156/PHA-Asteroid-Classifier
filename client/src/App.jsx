@@ -1,5 +1,5 @@
-import PHAAsteroidClassifier from "./components/PHAAsteroidClassifier";
+import SolarSystemExplorer from "./components/SolarSystemExplorer";
 
 export default function App() {
-  return <PHAAsteroidClassifier />;
+  return <SolarSystemExplorer />;
 }

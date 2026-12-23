@@ -375,11 +375,11 @@ async def predict_csv(
     threshold: float = Form(0.5),
     max_results: int = Form(25000),
 ) -> Dict[str, Any]:
-    raw_bytes = await file.read()
+    await file.seek(0)
     needed_lower = set(CANONICAL_LOWER_MAP.keys()) | {f.lower() for f in get_expected_features()}
     try:
         df = pd.read_csv(
-            io.BytesIO(raw_bytes),
+            file.file,
             low_memory=False,
             usecols=lambda col: str(col).strip().lstrip("\ufeff").lower() in needed_lower,
         )

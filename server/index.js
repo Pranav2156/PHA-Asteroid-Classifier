@@ -1,7 +1,9 @@
 require("dotenv").config();
 const fs = require("fs");
 const net = require("net");
+const os = require("os");
 const path = require("path");
+const crypto = require("crypto");
 const express = require("express");
 const cors = require("cors");
 const mongoose = require("mongoose");
@@ -31,9 +33,17 @@ const MAX_HISTORY_ITEMS = 200;
 app.use(cors());
 app.use(express.json({ limit: "25mb" }));
 
+const csvStorage = multer.diskStorage({
+  destination: (_req, _file, cb) => cb(null, os.tmpdir()),
+  filename: (_req, _file, cb) => {
+    const uid = crypto.randomBytes(8).toString("hex");
+    cb(null, `pha_upload_${Date.now()}_${uid}.csv`);
+  },
+});
+
 const upload = multer({
-  storage: multer.memoryStorage(),
-  limits: { fileSize: 250 * 1024 * 1024 }, // 250 MB CSV limit (supports full NASA dataset)
+  storage: csvStorage,
+  limits: { fileSize: 1024 * 1024 * 1024 }, // 1 GB CSV limit
 });
 
 let mongoConnected = false;
@@ -243,18 +253,20 @@ app.post("/api/predict", async (req, res) => {
   }
 });
 
-// Bulk CSV upload prediction
+// Bulk CSV upload prediction (streams large CSVs up to 1 GB from disk)
 app.post("/api/predict-csv", upload.single("file"), async (req, res) => {
+  const uploadedPath = req.file?.path;
   try {
-    if (!req.file) {
+    if (!req.file || !uploadedPath) {
       return res.status(400).json({ error: "No CSV file uploaded under field 'file'." });
     }
 
     const { data } = await withMlRetry(() => {
       const form = new FormData();
-      form.append("file", req.file.buffer, {
+      form.append("file", fs.createReadStream(uploadedPath), {
         filename: req.file.originalname || "asteroids.csv",
         contentType: "text/csv",
+        knownLength: req.file.size,
       });
       form.append("threshold", String(req.body.threshold ?? 0.5));
       if (req.body.max_results !== undefined) {
@@ -264,7 +276,7 @@ app.post("/api/predict-csv", upload.single("file"), async (req, res) => {
         headers: form.getHeaders(),
         maxContentLength: Infinity,
         maxBodyLength: Infinity,
-        timeout: 300000,
+        timeout: 1800000,
       });
     });
 
@@ -273,6 +285,10 @@ app.post("/api/predict-csv", upload.single("file"), async (req, res) => {
     const status = err.response?.status || 502;
     const detail = err.response?.data?.detail || err.message || "CSV prediction failed";
     return res.status(status).json({ error: detail });
+  } finally {
+    if (uploadedPath) {
+      fs.promises.unlink(uploadedPath).catch(() => {});
+    }
   }
 });
 
@@ -306,14 +322,16 @@ app.delete("/api/predictions", async (_req, res) => {
 
 app.use((err, _req, res, next) => {
   if (err && err.code === "LIMIT_FILE_SIZE") {
-    return res.status(413).json({ error: "Uploaded CSV exceeds the 250 MB limit." });
+    return res.status(413).json({ error: "Uploaded CSV exceeds the 1 GB limit." });
   }
   return next(err);
 });
 
-app.listen(PORT, "0.0.0.0", () => {
+const server = app.listen(PORT, "0.0.0.0", () => {
   console.log(`[Express] PHA Asteroid API running on http://0.0.0.0:${PORT}`);
   console.log(`[Express] Forwarding ML requests to ${ML_SERVICE_URL}`);
   // Wake ML service in background so cold-starting services warm up immediately
   axios.get(`${ML_SERVICE_URL}/health`, { timeout: 25000 }).catch(() => {});
 });
+server.requestTimeout = 1800000;
+server.headersTimeout = 60000;
