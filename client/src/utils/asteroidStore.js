@@ -456,8 +456,8 @@ export class AsteroidStore {
 
       catalogMatchTotal++;
       if (validOrbit) {
-        // 1=unscored non-NEO green, 2=unscored NEO amber, 3=predicted Safe green, 4=predicted PHA red
-        this.visState[idx] = isScored ? (isPha ? 4 : 3) : isNeo ? 2 : 1;
+        // 1=unscored non-NEO green, 2=NEO (unscored/safe) orange, 3=predicted Safe non-NEO green, 4=predicted PHA red
+        this.visState[idx] = isPha ? 4 : isNeo ? 2 : isScored ? 3 : 1;
         filteredValidTotal++;
         if (previewItems.length < catalogLimit) {
           previewItems.push({
@@ -472,7 +472,7 @@ export class AsteroidStore {
             isNeo,
             isScored,
             score: isScored ? score : null,
-            color: isPha ? "#ef4444" : !isScored && isNeo ? "#f59e0b" : "#22c55e",
+            color: isPha ? "#ef4444" : isNeo ? "#f97316" : "#22c55e",
           });
         }
       } else {

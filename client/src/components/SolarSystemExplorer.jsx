@@ -1244,25 +1244,23 @@ export default function SolarSystemExplorer() {
               cam,
               vp,
               item.isPha
-                ? "rgba(239, 68, 68, 0.25)"
-                : item.isSafe
-                ? "rgba(34, 197, 94, 0.20)"
-                : "rgba(163, 163, 163, 0.16)",
+                ? "rgba(239, 68, 68, 0.28)"
+                : item.isNeo
+                ? "rgba(249, 115, 22, 0.24)"
+                : "rgba(34, 197, 94, 0.18)",
               0.85
             );
           }
         }
 
-        // Selected / Custom Target Orbit Curve (PHA strictly from model prediction; unscored Non-NEO green)
+        // Selected / Custom Target Orbit Curve (PHA strictly from model prediction; Safe/unscored NEO orange; Non-NEO green)
         const activePred = s.activeResult;
-        const activeColor = activePred
-          ? activePred.probability >= s.threshold
-            ? "#ef4444"
-            : "#22c55e"
-          : s.activeElements.crossesEarth
+        const isActivePha = Boolean(activePred && activePred.probability >= s.threshold);
+        const isActiveNeo = Number(s.formState?.neo) === 1;
+        const activeColor = isActivePha
+          ? "#ef4444"
+          : isActiveNeo || s.activeElements.crossesEarth
           ? "#f97316"
-          : Number(s.formState?.neo) === 1
-          ? "#f59e0b"
           : "#22c55e";
 
         if (s.activeElements.hasValidOrbit && s.activeOrbitCurve.length > 0) {
@@ -1325,7 +1323,7 @@ export default function SolarSystemExplorer() {
             );
             if (!pos) continue;
             const proj = projectWorldPoint(mapRadialVec(pos, s.scaleMode), cam, vp);
-            fgCtx.fillStyle = st === 4 ? "#ef4444" : st === 2 ? "#f59e0b" : "#22c55e";
+            fgCtx.fillStyle = st === 4 ? "#ef4444" : st === 2 ? "#f97316" : "#22c55e";
             fgCtx.fillRect(proj.sx - sz * 0.5, proj.sy - sz * 0.5, sz, sz);
           }
         }
@@ -2461,12 +2459,12 @@ export default function SolarSystemExplorer() {
                     PHA
                   </span>
                   <span className="flex items-center gap-1">
-                    <span className="h-1.5 w-1.5 rounded-full bg-amber-500" />
-                    NEO
+                    <span className="h-1.5 w-1.5 rounded-full bg-orange-500" />
+                    NEO (Safe)
                   </span>
                   <span className="flex items-center gap-1">
-                    <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
-                    Safe / Non-NEO
+                    <span className="h-1.5 w-1.5 rounded-full bg-green-500" />
+                    Non-NEO
                   </span>
                 </div>
               </>
@@ -2668,7 +2666,15 @@ export default function SolarSystemExplorer() {
                           >
                             {formState.class || "UNK"} · auto
                           </span>
-                          <span className="rounded-[2px] border border-[#2f2f2f] bg-[#141414] px-1.5 py-0.5 text-neutral-400">
+                          <span
+                            className={`rounded-[2px] border px-1.5 py-0.5 ${
+                              Number(formState.neo) === 1
+                                ? displayedPred === 1
+                                  ? "border-red-800/80 bg-red-950/40 text-red-400"
+                                  : "border-orange-800/70 bg-orange-950/35 text-orange-300"
+                                : "border-[#2f2f2f] bg-[#141414] text-neutral-400"
+                            }`}
+                          >
                             {Number(formState.neo) === 1 ? "NEO" : "Non-NEO"}
                           </span>
                           {activeElements.hasValidOrbit && activeElements.crossesEarth && (

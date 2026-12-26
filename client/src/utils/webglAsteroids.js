@@ -82,13 +82,13 @@ void main() {
   gl_Position = vec4(ndcX, ndcY, 0.0, 1.0);
   gl_PointSize = (a_state > 3.5) ? max(u_pointSize, u_pointSize + 0.5) : u_pointSize;
 
-  // States: 1 = unscored non-NEO (green), 2 = unscored NEO (amber), 3 = Safe (green), 4 = PHA (red)
+  // States: 1 = unscored non-NEO (green), 2 = NEO safe/unscored (orange), 3 = Safe non-NEO (green), 4 = PHA (red)
   if (a_state > 3.5) {
     v_color = vec4(0.937, 0.267, 0.267, min(1.0, u_alpha + 0.38));
   } else if (a_state > 2.5) {
     v_color = vec4(0.133, 0.773, 0.369, min(1.0, u_alpha + 0.14));
   } else if (a_state > 1.5) {
-    v_color = vec4(0.961, 0.620, 0.043, min(1.0, u_alpha + 0.22));
+    v_color = vec4(0.976, 0.451, 0.086, min(1.0, u_alpha + 0.24));
   } else {
     v_color = vec4(0.133, 0.773, 0.369, u_alpha);
   }
