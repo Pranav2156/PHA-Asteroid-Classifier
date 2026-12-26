@@ -111,8 +111,27 @@ def _derive_jpl_orbit_class_series(
     return pd.Series(np.select(conditions, choices, default="UNK"), index=a.index, dtype="object")
 
 
+def format_derived_warning_counts(counts: Dict[str, int]) -> List[str]:
+    warnings: List[str] = []
+    for col in ("q", "ad", "per", "n"):
+        cnt = counts.get(col, 0)
+        if cnt > 0:
+            warnings.append(
+                f"Provided '{col}' differed from recomputed value in {cnt:,} row(s); using recomputed values from a and e."
+            )
+    if counts.get("neo", 0) > 0:
+        warnings.append(
+            f"Provided 'neo' differed from q < 1.3 rule in {counts['neo']:,} row(s); using recomputed values."
+        )
+    if counts.get("class", 0) > 0:
+        warnings.append(
+            f"Provided 'class' differed from JPL SBDB derivation in {counts['class']:,} row(s); using recomputed values."
+        )
+    return warnings
+
+
 def apply_derived_fields_df(
-    df: pd.DataFrame, norm_binary_fn: Any = None
+    df: pd.DataFrame, norm_binary_fn: Any = None, warning_counts: Optional[Dict[str, int]] = None
 ) -> Tuple[pd.DataFrame, List[str]]:
     """
     Recompute q, ad, per, n, neo, class from `a` and `e` on a DataFrame.
@@ -136,7 +155,7 @@ def apply_derived_fields_df(
     neo_calc.loc[valid] = np.where(q_calc.loc[valid] < 1.3, 1.0, 0.0)
     class_calc = _derive_jpl_orbit_class_series(a, q_calc, ad_calc, e, valid)
 
-    warnings: List[str] = []
+    local_counts: Dict[str, int] = {}
     checks = [
         ("q", q_calc, 0.005, 0.005),
         ("ad", ad_calc, 0.005, 0.005),
@@ -150,18 +169,14 @@ def apply_derived_fields_df(
             bad = valid & prov.notna() & (diff > abs_tol) & (diff > calc.abs() * rel_tol)
             bad_count = int(bad.sum())
             if bad_count > 0:
-                warnings.append(
-                    f"Provided '{col}' differed from recomputed value in {bad_count} row(s); using recomputed values from a and e."
-                )
+                local_counts[col] = local_counts.get(col, 0) + bad_count
 
     if "neo" in work.columns and norm_binary_fn is not None:
         prov_neo = norm_binary_fn(work["neo"])
         bad_neo = valid & prov_neo.notna() & (prov_neo != neo_calc)
         bad_count = int(bad_neo.sum())
         if bad_count > 0:
-            warnings.append(
-                f"Provided 'neo' differed from q < 1.3 rule in {bad_count} row(s); using recomputed values."
-            )
+            local_counts["neo"] = local_counts.get("neo", 0) + bad_count
 
     if "class" in work.columns:
         prov_cls = work["class"].fillna("").astype(str).str.strip().str.upper()
@@ -169,9 +184,11 @@ def apply_derived_fields_df(
         bad_cls = valid & has_cls & (prov_cls != class_calc)
         bad_count = int(bad_cls.sum())
         if bad_count > 0:
-            warnings.append(
-                f"Provided 'class' differed from JPL SBDB derivation in {bad_count} row(s); using recomputed values."
-            )
+            local_counts["class"] = local_counts.get("class", 0) + bad_count
+
+    if warning_counts is not None:
+        for k, v in local_counts.items():
+            warning_counts[k] = warning_counts.get(k, 0) + v
 
     work["q"] = q_calc
     work["ad"] = ad_calc
@@ -180,4 +197,4 @@ def apply_derived_fields_df(
     work["neo"] = neo_calc
     work["class"] = class_calc
 
-    return work, warnings
+    return work, format_derived_warning_counts(local_counts)

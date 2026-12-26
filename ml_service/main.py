@@ -1,20 +1,29 @@
-import io
+import json
 import os
 import pickle
+import struct
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import joblib
 import numpy as np
 import pandas as pd
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Request, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
 try:
-    from orbital import REQUIRED_INPUT_FEATURES, apply_derived_fields_df
+    from orbital import (
+        REQUIRED_INPUT_FEATURES,
+        apply_derived_fields_df,
+        format_derived_warning_counts,
+    )
 except ImportError:
-    from .orbital import REQUIRED_INPUT_FEATURES, apply_derived_fields_df
+    from .orbital import (
+        REQUIRED_INPUT_FEATURES,
+        apply_derived_fields_df,
+        format_derived_warning_counts,
+    )
 
 app = FastAPI(title="PHA Asteroid Classifier ML Service", version="1.1.0")
 
@@ -158,7 +167,9 @@ def canonicalize_columns(df: pd.DataFrame) -> pd.DataFrame:
     return work
 
 
-def prepare_dataframe(df: pd.DataFrame) -> tuple[pd.DataFrame, List[str]]:
+def prepare_dataframe(
+    df: pd.DataFrame, warning_counts: Optional[Dict[str, int]] = None
+) -> tuple[pd.DataFrame, List[str]]:
     """
     Validate required input columns (H, a, e, i, om, w, ma), recompute derived
     fields (q, ad, per, n, neo, class) from (a, e), and align columns to model.
@@ -173,7 +184,7 @@ def prepare_dataframe(df: pd.DataFrame) -> tuple[pd.DataFrame, List[str]]:
             detail=f"Missing required CSV/input columns: {missing}. Required: {REQUIRED_INPUT_FEATURES}",
         )
 
-    work, derived_warnings = apply_derived_fields_df(work, normalize_binary_series)
+    work, derived_warnings = apply_derived_fields_df(work, normalize_binary_series, warning_counts)
 
     X = work[expected].copy()
     for col in X.columns:
@@ -209,27 +220,32 @@ def run_inference(X: pd.DataFrame, threshold: float) -> tuple[np.ndarray, np.nda
     return probs, preds
 
 
-def compute_histogram_evaluation(
-    probs: np.ndarray, actual_series: pd.Series, threshold: float
-) -> Optional[Dict[str, Any]]:
-    """Compute exact confusion counts, 1000-bin probability histograms, and F1-optimal threshold."""
+def update_histograms(
+    pos_hist: np.ndarray, neg_hist: np.ndarray, probs: np.ndarray, actual_series: pd.Series
+) -> None:
     valid_mask = actual_series.isin([0, 1]).to_numpy()
     if not np.any(valid_mask):
-        return None
-
+        return
     y_true = actual_series.to_numpy()[valid_mask].astype(int)
     y_prob = probs[valid_mask]
-
     bins = np.clip(np.floor(y_prob * 1000.0 + 1e-9).astype(int), 0, 999)
-    pos_hist = np.bincount(bins[y_true == 1], minlength=1000)
-    neg_hist = np.bincount(bins[y_true == 0], minlength=1000)
+    pos_hist += np.bincount(bins[y_true == 1], minlength=1000)
+    neg_hist += np.bincount(bins[y_true == 0], minlength=1000)
+
+
+def finalize_histogram_evaluation(
+    pos_hist: np.ndarray, neg_hist: np.ndarray, threshold: float
+) -> Optional[Dict[str, Any]]:
+    """Compute exact confusion counts, 1000-bin probability histograms, and F1-optimal threshold."""
+    total_pos = int(pos_hist.sum())
+    total_neg = int(neg_hist.sum())
+    total = total_pos + total_neg
+    if total == 0:
+        return None
 
     # Cumulative counts from threshold bin k..999 for all 1000 bins (0.000..0.999)
     tp_curve = np.cumsum(pos_hist[::-1])[::-1]
     fp_curve = np.cumsum(neg_hist[::-1])[::-1]
-    total_pos = int(pos_hist.sum())
-    total_neg = int(neg_hist.sum())
-    total = total_pos + total_neg
 
     th_idx = int(np.clip(round(float(threshold) * 1000), 0, 999))
     tp = int(tp_curve[th_idx])
@@ -374,70 +390,179 @@ async def predict_csv(
     file: UploadFile = File(...),
     threshold: float = Form(0.5),
     max_results: int = Form(25000),
-) -> Dict[str, Any]:
+    response_mode: str = Form("json"),
+) -> Any:
     await file.seek(0)
     needed_lower = set(CANONICAL_LOWER_MAP.keys()) | {f.lower() for f in get_expected_features()}
+    is_binary = str(response_mode).strip().lower() == "binary"
+    chunk_size = 200000
+
     try:
-        df = pd.read_csv(
+        reader = pd.read_csv(
             file.file,
             low_memory=False,
             usecols=lambda col: str(col).strip().lstrip("\ufeff").lower() in needed_lower,
+            chunksize=chunk_size,
         )
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Could not parse CSV: {exc}")
 
-    if len(df.columns) == 0:
-        raise HTTPException(
-            status_code=400,
-            detail="Uploaded CSV does not contain any recognized orbital columns (H, a, e, i, om, w, ma).",
-        )
-    if df.empty:
-        raise HTTPException(status_code=400, detail="Uploaded CSV has no rows.")
+    prob_chunks: List[np.ndarray] = []
+    warning_counts: Dict[str, int] = {}
+    pos_hist = np.zeros(1000, dtype=np.int64)
+    neg_hist = np.zeros(1000, dtype=np.int64)
+    total_count = 0
+    pha_detected = 0
 
-    df = canonicalize_columns(df)
-    df = df.dropna(how="all").reset_index(drop=True)
-    if df.empty:
+    preview_limit = max(1, min(int(max_results), 100000))
+    preview_names: List[str] = []
+    preview_probs: List[float] = []
+    preview_preds: List[int] = []
+    preview_actual: List[Optional[int]] = []
+
+    try:
+        first_chunk = True
+        for chunk in reader:
+            if first_chunk:
+                first_chunk = False
+                if len(chunk.columns) == 0:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="Uploaded CSV does not contain any recognized orbital columns (H, a, e, i, om, w, ma).",
+                    )
+
+            chunk = canonicalize_columns(chunk)
+            chunk = chunk.dropna(how="all").reset_index(drop=True)
+            if chunk.empty:
+                continue
+
+            X, _ = prepare_dataframe(chunk, warning_counts)
+            probs, preds = run_inference(X, float(threshold))
+
+            total_count += len(chunk)
+            pha_detected += int(np.sum(preds == 1))
+
+            actual_series = normalize_binary_series(chunk["pha"]) if "pha" in chunk.columns else None
+            if actual_series is not None:
+                update_histograms(pos_hist, neg_hist, probs, actual_series)
+
+            if is_binary:
+                prob_chunks.append(np.asarray(probs, dtype=np.float32))
+            elif len(preview_names) < preview_limit:
+                need = preview_limit - len(preview_names)
+                take = min(need, len(chunk))
+                preview_names.extend(extract_display_names(chunk.iloc[:take]))
+                preview_probs.extend(np.round(probs[:take], 6).tolist())
+                preview_preds.extend(preds[:take].tolist())
+                if actual_series is not None:
+                    preview_actual.extend(
+                        [int(v) if pd.notna(v) else None for v in actual_series.iloc[:take].tolist()]
+                    )
+                else:
+                    preview_actual.extend([None] * take)
+
+            del chunk, X, probs, preds
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Could not parse CSV: {exc}")
+
+    if total_count == 0:
         raise HTTPException(status_code=400, detail="Uploaded CSV has no non-empty rows.")
 
-    X, derived_warnings = prepare_dataframe(df)
-    probs, preds = run_inference(X, float(threshold))
+    derived_warnings = format_derived_warning_counts(warning_counts)
+    evaluation = finalize_histogram_evaluation(pos_hist, neg_hist, float(threshold))
 
-    actual_series = normalize_binary_series(df["pha"]) if "pha" in df.columns else None
-    evaluation = (
-        compute_histogram_evaluation(probs, actual_series, float(threshold))
-        if actual_series is not None
-        else None
-    )
+    if is_binary:
+        all_probs = np.concatenate(prob_chunks) if prob_chunks else np.empty(0, dtype=np.float32)
+        header_obj = {
+            "count": total_count,
+            "threshold": float(threshold),
+            "pha_detected": pha_detected,
+            "features_used": get_expected_features(),
+            "warnings": derived_warnings,
+            "evaluation": evaluation,
+        }
+        header_bytes = json.dumps(header_obj).encode("utf-8")
+        pad_len = (-len(header_bytes)) % 4
+        if pad_len:
+            header_bytes += b" " * pad_len
+        payload = struct.pack("<I", len(header_bytes)) + header_bytes + all_probs.tobytes()
+        return Response(content=payload, media_type="application/octet-stream")
 
-    limit = max(1, min(int(max_results), len(df)))
-    names = extract_display_names(df.iloc[:limit])
-    probs_head = np.round(probs[:limit], 6).tolist()
-    preds_head = preds[:limit].tolist()
-    actual_head = (
-        [int(v) if pd.notna(v) else None for v in actual_series.iloc[:limit].tolist()]
-        if actual_series is not None
-        else [None] * limit
-    )
-
+    returned_count = len(preview_names)
     results = [
         {
             "index": idx,
-            "name": names[idx],
-            "probability": float(probs_head[idx]),
-            "prediction": int(preds_head[idx]),
-            "actual_pha": actual_head[idx],
+            "name": preview_names[idx],
+            "probability": float(preview_probs[idx]),
+            "prediction": int(preview_preds[idx]),
+            "actual_pha": preview_actual[idx],
         }
-        for idx in range(limit)
+        for idx in range(returned_count)
     ]
 
     return {
-        "count": len(df),
-        "returned_count": limit,
-        "truncated": len(df) > limit,
+        "count": total_count,
+        "returned_count": returned_count,
+        "truncated": total_count > returned_count,
         "threshold": float(threshold),
-        "pha_detected": int(np.sum(preds == 1)),
+        "pha_detected": pha_detected,
         "features_used": get_expected_features(),
         "warnings": derived_warnings,
         "evaluation": evaluation,
         "results": results,
     }
+
+
+BINARY_NUM_COLS: List[str] = ["neo", "H", "e", "a", "q", "i", "om", "w", "ma", "ad", "n", "per"]
+BINARY_CLASS_NAMES = np.array(
+    ["UNK", "AMO", "APO", "AST", "ATE", "CEN", "IEO", "IMB", "MBA", "MCA", "OMB", "TJN", "TNO"],
+    dtype=object,
+)
+
+
+@app.post("/predict-batch")
+async def predict_batch(request: Request, threshold: float = 0.5) -> Response:
+    """
+    Fast binary-columnar inference endpoint ("PHAB" header + 12 Float64 columns + Uint8 classIds).
+    Feeds exact columns to the untouched model.pkl without CSV text parsing overhead.
+    """
+    raw = await request.body()
+    if len(raw) < 8 or raw[:4] != b"PHAB":
+        raise HTTPException(status_code=400, detail="Invalid binary batch header.")
+
+    count = struct.unpack("<I", raw[4:8])[0]
+    if count == 0:
+        return Response(content=b"", media_type="application/octet-stream")
+
+    expected_len = 8 + count * 97
+    if len(raw) != expected_len:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Batch payload length mismatch: expected {expected_len}, got {len(raw)}.",
+        )
+
+    cols: Dict[str, Any] = {}
+    offset = 8
+    stride_bytes = count * 8
+    for col in BINARY_NUM_COLS:
+        arr = np.frombuffer(raw, dtype="<f8", count=count, offset=offset)
+        if not np.all(np.isfinite(arr)):
+            arr = np.where(np.isinf(arr), np.nan, arr)
+        cols[col] = arr
+        offset += stride_bytes
+
+    class_ids = np.frombuffer(raw, dtype=np.uint8, count=count, offset=offset)
+    safe_ids = np.clip(class_ids, 0, len(BINARY_CLASS_NAMES) - 1)
+    cols["class"] = BINARY_CLASS_NAMES[safe_ids]
+
+    df = pd.DataFrame(cols)
+    expected = get_expected_features()
+    missing = [c for c in expected if c not in df.columns]
+    if missing:
+        raise HTTPException(status_code=400, detail=f"Model expects missing feature(s): {missing}")
+
+    X = df[expected]
+    probs, _ = run_inference(X, float(threshold))
+    return Response(content=np.asarray(probs, dtype="<f4").tobytes(), media_type="application/octet-stream")

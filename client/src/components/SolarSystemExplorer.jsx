@@ -42,20 +42,28 @@ import {
   projectWorldPoint,
 } from "../utils/solarSystemData";
 import {
-  MAX_BROWSER_ROWS,
   FEATURE_META,
   SAMPLE_CSV_TEXT,
   withDerivedFields,
   formatDerivedDisplay,
   createCustomAsteroid,
-  parseCSV,
-  buildCsvFromDataset,
 } from "../utils/csvAsteroids";
+import {
+  parseCSVTextToStore,
+  parseCSVFileStream,
+  collectActiveIndices,
+  buildBinaryBatchBuffer,
+  FLAG_VALID_ORBIT,
+  getClassName,
+} from "../utils/asteroidStore";
+import { WebGLAsteroidRenderer } from "../utils/webglAsteroids";
 
 const ENV_API_URL = (import.meta.env.VITE_API_URL || "").trim();
 const API_STORAGE_KEY = "pha_api_base";
 const EDITABLE_SET = new Set(EDITABLE_ORBITAL_KEYS);
-const MAX_CSV_BYTES = 1024 * 1024 * 1024; // 1 GB max CSV upload limit
+const MAX_CSV_BYTES = 2 * 1024 * 1024 * 1024; // 2 GB streaming limit (supports 1.6M+ NASA rows)
+const DEG_TO_RAD = Math.PI / 180;
+const TWO_PI = Math.PI * 2;
 
 const BTN_SECONDARY_CLS =
   "rounded-[3px] border border-[#363636] bg-[#141414] text-neutral-200 transition hover:border-[#5c5c5c] hover:bg-[#202020] hover:text-white disabled:opacity-35";
@@ -106,25 +114,6 @@ function formatEpochDate(offsetDays) {
   const m = String(dt.getUTCMonth() + 1).padStart(2, "0");
   const d = String(dt.getUTCDate()).padStart(2, "0");
   return `${y}-${m}-${d}`;
-}
-
-function getAsteroidRiskState(row, predObj, threshold) {
-  if (predObj) {
-    const isPha = predObj.probability >= threshold;
-    return {
-      isPha,
-      isScored: true,
-      score: predObj.probability,
-      color: isPha ? "#ef4444" : Number(row.neo) === 1 ? "#f59e0b" : "#22c55e",
-    };
-  }
-  const csvPha = row.pha === 1;
-  return {
-    isPha: csvPha,
-    isScored: false,
-    score: null,
-    color: csvPha ? "#ef4444" : Number(row.neo) === 1 ? "#f59e0b" : "#22c55e",
-  };
 }
 
 function PhaBadge({ prediction }) {
@@ -178,6 +167,103 @@ function drawProjectedOrbitCurve(ctx, orbitPts, scaleMode, camera, viewport, str
   ctx.restore();
 }
 
+/**
+ * Zero-allocation hit-tester over columnar TypedArrays (handles 1.6M+ rows cleanly on tap/click).
+ */
+function pickNearestStoreAsteroid(store, simDays, cam, vp, scaleMode, lx, ly, maxDistPx) {
+  if (!store || store.count === 0) return null;
+  const cx = vp.width * 0.5 + (cam.panX || 0);
+  const cy = vp.height * 0.5 + (cam.panY || 0);
+  const yaw = (cam.yawDeg || 0) * DEG_TO_RAD;
+  const pitch = (cam.pitchDeg ?? 90) * DEG_TO_RAD;
+  const cosY = Math.cos(yaw);
+  const sinY = Math.sin(yaw);
+  const cosP = Math.cos(pitch);
+  const sinP = Math.sin(pitch);
+  const tiltFactor = 1 - Math.abs(sinP);
+  const usePersp = tiltFactor > 0.02;
+  const isBalanced = scaleMode === "balanced";
+  const scaleBase = cam.baseScale * cam.zoom;
+
+  const glElems = store.glElems;
+  const P = store.P;
+  const Q = store.Q;
+  const visState = store.visState;
+  const maxDistSq = maxDistPx * maxDistPx;
+
+  let bestIdx = -1;
+  let bestDistSq = maxDistSq;
+
+  for (let idx = 0; idx < store.count; idx++) {
+    if (visState[idx] === 0) continue;
+
+    const gIdx = idx * 4;
+    const a = glElems[gIdx];
+    const e = glElems[gIdx + 1];
+    const ma0 = glElems[gIdx + 2];
+    const n = glElems[gIdx + 3];
+
+    let mDeg = (ma0 + ((n * simDays) % 360)) % 360;
+    if (mDeg < 0) mDeg += 360;
+    const M = mDeg * DEG_TO_RAD;
+
+    let E = e < 0.75 ? M : Math.PI;
+    for (let k = 0; k < 4; k++) {
+      const f = E - e * Math.sin(E) - M;
+      const fp = 1 - e * Math.cos(E);
+      E -= f / (fp > 1e-4 ? fp : 1e-4);
+    }
+
+    const xv = a * (Math.cos(E) - e);
+    const yv = a * Math.sqrt(Math.max(0, 1 - e * e)) * Math.sin(E);
+
+    const pIdx = idx * 3;
+    let px = xv * P[pIdx] + yv * Q[pIdx];
+    let py = xv * P[pIdx + 1] + yv * Q[pIdx + 1];
+    let pz = xv * P[pIdx + 2] + yv * Q[pIdx + 2];
+
+    if (isBalanced) {
+      const r = Math.hypot(px, py, pz);
+      if (r > 1e-5) {
+        const fac = Math.pow(r, 0.56) / r;
+        px *= fac;
+        py *= fac;
+        pz *= fac;
+      }
+    }
+
+    const x1 = px * cosY - py * sinY;
+    const y1 = px * sinY + py * cosY;
+    const screenYWorld = y1 * sinP + pz * cosP;
+    const persp = usePersp
+      ? 38 / Math.max(8, 38 - (pz * sinP - y1 * cosP) * tiltFactor)
+      : 1;
+
+    const pxPerUnit = scaleBase * persp;
+    const sx = cx + x1 * pxPerUnit;
+    const sy = cy - screenYWorld * pxPerUnit;
+
+    const dx = sx - lx;
+    const dy = sy - ly;
+    const d2 = dx * dx + dy * dy;
+    if (d2 <= bestDistSq) {
+      bestDistSq = d2;
+      bestIdx = idx;
+    }
+  }
+
+  if (bestIdx === -1) return null;
+  const score = store.getScore(bestIdx);
+  return {
+    type: "asteroid",
+    rowIdx: bestIdx,
+    name: store.getName(bestIdx),
+    orbitClass: getClassName(store.classIds[bestIdx]),
+    q: store.flags[bestIdx] & FLAG_VALID_ORBIT ? store.q[bestIdx] : null,
+    risk: { isScored: score !== null, score },
+  };
+}
+
 export default function SolarSystemExplorer() {
   // -------------------- API / STACK HEALTH --------------------
   const [apiBase, setApiBase] = useState(getInitialApiBase);
@@ -188,33 +274,39 @@ export default function SolarSystemExplorer() {
   const isCheckingHealthRef = useRef(false);
   const wasExpressOnlineRef = useRef(false);
 
-  // -------------------- DATASET & CLASSIFIER STATE --------------------
-  const initialParsed = useMemo(() => parseCSV(SAMPLE_CSV_TEXT), []);
-  const [dataset, setDataset] = useState(() => initialParsed.rows);
-  const [totalFileRows, setTotalFileRows] = useState(() => initialParsed.totalRows);
+  // -------------------- COLUMNAR DATASET & CLASSIFIER STATE --------------------
+  const initialParsed = useMemo(() => parseCSVTextToStore(SAMPLE_CSV_TEXT), []);
+  const storeRef = useRef(initialParsed.store);
+  const needsFullUploadRef = useRef(true);
+  const [storeSeq, setStoreSeq] = useState(0); // bumped on CSV replace or row add/edit/delete/score
+
+  const [datasetCount, setDatasetCount] = useState(() => initialParsed.store.activeCount);
+  const [totalFileRows, setTotalFileRows] = useState(() => initialParsed.store.count);
   const [csvFile, setCsvFile] = useState(null);
   const [csvFileName, setCsvFileName] = useState("sample_asteroids.csv");
   const [selectedIdx, setSelectedIdx] = useState(0);
   const [isCustom, setIsCustom] = useState(false);
-  const [formState, setFormState] = useState(() => initialParsed.rows[0]);
+  const [formState, setFormState] = useState(() => initialParsed.store.getRow(0));
   const [threshold, setThreshold] = useState(0.5);
   const [autoPredict, setAutoPredict] = useState(false);
 
-  const [predictionsByIdx, setPredictionsByIdx] = useState({});
   const [hasDatasetEdits, setHasDatasetEdits] = useState(false);
   const [activeResult, setActiveResult] = useState(null);
   const [history, setHistory] = useState([]);
   const [loading, setLoading] = useState(false);
   const [batchLoading, setBatchLoading] = useState(false);
+  const [batchProgress, setBatchProgress] = useState(null); // { scored, total, pct, batchNum, totalBatches }
+  const [parseProgress, setParseProgress] = useState(null); // { rowsParsed, pct } while streaming large CSV
   const [errorMsg, setErrorMsg] = useState("");
   const [csvWarning, setCsvWarning] = useState(() => initialParsed.warning || "");
   const [showJson, setShowJson] = useState(false);
 
   const fileInputRef = useRef(null);
-  const nextRowIdRef = useRef(initialParsed.rows.length);
+  const streamAbortRef = useRef(null);
+  const batchAbortRef = useRef(null);
 
   // -------------------- EXPLORER PANELS & CAMERA STATE --------------------
-  const [leftTab, setLeftTab] = useState("catalog"); // "catalog" | "history"
+  const [leftTab, setLeftTab] = useState("catalog");
   const [leftOpen, setLeftOpen] = useState(() =>
     typeof window !== "undefined" ? window.innerWidth >= 1024 : true
   );
@@ -222,15 +314,23 @@ export default function SolarSystemExplorer() {
     typeof window !== "undefined" ? window.innerWidth >= 1024 : true
   );
 
-  const [searchQuery, setSearchQuery] = useState("");
-  const [popFilter, setPopFilter] = useState("all"); // "all" | "pha" | "neo" | "safe"
+  const [searchInput, setSearchInput] = useState("");
+  const [debouncedSearch, setDebouncedSearch] = useState("");
+  const [popFilter, setPopFilter] = useState("all");
+  const [catalogLimit, setCatalogLimit] = useState(200);
+  const [catalogState, setCatalogState] = useState({
+    filteredValidTotal: initialParsed.store.count,
+    catalogMatchTotal: initialParsed.store.count,
+    previewItems: [],
+  });
+
   const [scaleMode, setScaleMode] = useState("balanced");
   const [showPlanetOrbits, setShowPlanetOrbits] = useState(true);
   const [showLabels, setShowLabels] = useState(true);
   const [showBeltCloud, setShowBeltCloud] = useState(true);
   const [showDatasetOrbits, setShowDatasetOrbits] = useState(false);
 
-  // Right inspector accordions & body focus
+  // Right inspector accordions & focus
   const [inspectedPlanet, setInspectedPlanet] = useState(null);
   const [manualOpen, setManualOpen] = useState(true);
   const [derivedOpen, setDerivedOpen] = useState(false);
@@ -251,7 +351,7 @@ export default function SolarSystemExplorer() {
   const simDaysRef = useRef(0);
 
   const [zoomHud, setZoomHud] = useState(1.0);
-  const [interactionMode, setInteractionMode] = useState("rotate"); // "rotate" | "pan"
+  const [interactionMode, setInteractionMode] = useState("rotate");
   const [focusTarget, setFocusTarget] = useState(null);
   const camRef = useRef({
     yawDeg: -26,
@@ -261,12 +361,73 @@ export default function SolarSystemExplorer() {
     zoom: 1.0,
   });
 
-  const canvasRef = useRef(null);
+  // 3-layer Canvas & WebGL refs
+  const bgCanvasRef = useRef(null);
+  const glCanvasRef = useRef(null);
+  const fgCanvasRef = useRef(null);
+  const glRendererRef = useRef(null);
   const viewportRef = useRef({ width: 1200, height: 800 });
   const hitTargetsRef = useRef([]);
   const activePointersRef = useRef(new Map());
   const gestureStartRef = useRef(null);
   const pinchStateRef = useRef(null);
+
+  // Debounce search so typing across 1.6M rows stays instant
+  useEffect(() => {
+    const id = window.setTimeout(() => {
+      setDebouncedSearch(searchInput);
+      setCatalogLimit(200);
+    }, 150);
+    return () => window.clearTimeout(id);
+  }, [searchInput]);
+
+  // Cleanup any in-flight streams on unmount
+  useEffect(() => {
+    return () => {
+      if (streamAbortRef.current) streamAbortRef.current.abort();
+      if (batchAbortRef.current) batchAbortRef.current.abort();
+    };
+  }, []);
+
+  // -------------------- INITIALIZE WEBGL LAYER --------------------
+  useEffect(() => {
+    const glCanvas = glCanvasRef.current;
+    if (!glCanvas) return undefined;
+    try {
+      const renderer = new WebGLAsteroidRenderer(glCanvas);
+      glRendererRef.current = renderer;
+      renderer.uploadGeometry(storeRef.current);
+      return () => {
+        renderer.destroy();
+        glRendererRef.current = null;
+      };
+    } catch {
+      glRendererRef.current = null;
+      return undefined;
+    }
+  }, []);
+
+  // -------------------- RECOMPUTE FILTERED VISIBILITY & SYNC WEBGL --------------------
+  useEffect(() => {
+    const store = storeRef.current;
+    const summary = store.recomputeVisibility({
+      searchQuery: debouncedSearch,
+      popFilter,
+      threshold,
+      catalogLimit,
+    });
+    setCatalogState(summary);
+
+    const gl = glRendererRef.current;
+    if (gl) {
+      if (needsFullUploadRef.current || gl.count !== store.count) {
+        gl.uploadGeometry(store);
+        needsFullUploadRef.current = false;
+      } else {
+        gl.uploadStateOnly(store);
+      }
+    }
+  }, [debouncedSearch, popFilter, threshold, catalogLimit, storeSeq]);
 
   // -------------------- BACKEND HEALTH & HISTORY --------------------
   const fetchHistory = useCallback(async () => {
@@ -351,7 +512,6 @@ export default function SolarSystemExplorer() {
         const payload = {
           name: asteroidObj.name,
           class_code: asteroidObj.class,
-          pha: asteroidObj.pha,
           threshold,
         };
         for (const f of FEATURE_META) {
@@ -370,7 +530,8 @@ export default function SolarSystemExplorer() {
         }
         setActiveResult(data);
         if (rowIdx !== null) {
-          setPredictionsByIdx((prev) => ({ ...prev, [rowIdx]: data }));
+          storeRef.current.setScore(rowIdx, data.probability);
+          setStoreSeq((s) => s + 1);
         }
         fetchHistory();
       } catch (err) {
@@ -400,27 +561,27 @@ export default function SolarSystemExplorer() {
     }
   }, []);
 
-  const commitCustomToDataset = useCallback(
-    (draftObj) => {
-      const newId = nextRowIdRef.current++;
-      const newRow = withDerivedFields({
-        ...draftObj,
-        _rowIdx: newId,
-        _isCustom: true,
-        pha: null,
-        name: String(draftObj.name || "").trim() || `Custom Asteroid #${newId + 1}`,
-      });
-      const nextLen = dataset.length + 1;
-      setDataset((prev) => [...prev, newRow]);
-      setTotalFileRows((prev) => prev + 1);
-      setHasDatasetEdits(true);
-      setIsCustom(false);
-      setSelectedIdx(nextLen - 1);
-      setFormState({ ...newRow });
-      return newRow;
-    },
-    [dataset.length]
-  );
+  const commitCustomToDataset = useCallback((draftObj) => {
+    const store = storeRef.current;
+    const newRow = withDerivedFields({
+      ...draftObj,
+      _isCustom: true,
+      pha: null,
+      name: String(draftObj.name || "").trim() || `Custom Asteroid #${store.count + 1}`,
+    });
+    const newId = store.appendRow(newRow);
+    newRow._rowIdx = newId;
+    needsFullUploadRef.current = true;
+
+    setDatasetCount(store.activeCount);
+    setTotalFileRows((prev) => prev + 1);
+    setHasDatasetEdits(true);
+    setIsCustom(false);
+    setSelectedIdx(newId);
+    setFormState(store.getRow(newId));
+    setStoreSeq((s) => s + 1);
+    return store.getRow(newId);
+  }, []);
 
   const updateFeatureField = useCallback(
     (key, value) => {
@@ -432,23 +593,22 @@ export default function SolarSystemExplorer() {
         return;
       }
 
-      if (formState._isCustom && formState._rowIdx !== null) {
+      if (formState._isCustom && formState._rowIdx !== null && formState._rowIdx !== undefined) {
         const targetId = formState._rowIdx;
         const nextRow = withDerivedFields({ ...formState, [key]: value });
+        const store = storeRef.current;
+        store.updateRow(targetId, nextRow);
+        if (glRendererRef.current) {
+          glRendererRef.current.updateSingleVertex(store, targetId);
+        }
         setFormState(nextRow);
-        setDataset((prev) => prev.map((r) => (r._rowIdx === targetId ? nextRow : r)));
-        setPredictionsByIdx((prev) => {
-          if (!prev[targetId]) return prev;
-          const copy = { ...prev };
-          delete copy[targetId];
-          return copy;
-        });
         setActiveResult(null);
         setHasDatasetEdits(true);
+        setStoreSeq((s) => s + 1);
         return;
       }
 
-      // Detach CSV row into a custom draft so source rows stay untouched
+      // Detach CSV row into a custom draft cleanly
       setIsCustom(true);
       setActiveResult(null);
       setFormState((prev) =>
@@ -468,100 +628,73 @@ export default function SolarSystemExplorer() {
   const updateCustomName = useCallback(
     (newName) => {
       setFormState((prev) => ({ ...prev, name: newName }));
-      if (!isCustom && formState._isCustom && formState._rowIdx !== null) {
-        const targetId = formState._rowIdx;
-        setDataset((prev) => prev.map((r) => (r._rowIdx === targetId ? { ...r, name: newName } : r)));
+      if (!isCustom && formState._isCustom && formState._rowIdx !== null && formState._rowIdx !== undefined) {
+        storeRef.current.updateNameOnly(formState._rowIdx, newName);
         setHasDatasetEdits(true);
+        setStoreSeq((s) => s + 1);
       }
     },
     [isCustom, formState._isCustom, formState._rowIdx]
   );
 
   const selectAsteroid = useCallback(
-    (idx) => {
-      if (idx < 0 || idx >= dataset.length) return;
-      const item = dataset[idx];
+    (rowIdx) => {
+      const store = storeRef.current;
+      if (rowIdx < 0 || rowIdx >= store.count || store.isDeleted(rowIdx)) return;
+      const item = store.getRow(rowIdx);
       setInspectedPlanet(null);
       setIsCustom(false);
-      setSelectedIdx(idx);
-      setFormState({ ...item });
-      const cached = predictionsByIdx[item._rowIdx];
-      if (cached) {
-        const pred = cached.probability >= threshold ? 1 : 0;
+      setSelectedIdx(rowIdx);
+      setFormState(item);
+
+      const prob = store.getScore(rowIdx);
+      if (prob !== null) {
+        const pred = prob >= threshold ? 1 : 0;
         setActiveResult({
-          ...cached,
+          probability: prob,
           prediction: pred,
           label: pred === 1 ? "PHA (Potentially Hazardous)" : "Non-PHA (Safe)",
           threshold,
         });
       } else if (autoPredict) {
-        runSinglePredict(item, item._rowIdx);
+        runSinglePredict(item, rowIdx);
       } else {
         setActiveResult(null);
       }
     },
-    [dataset, predictionsByIdx, threshold, autoPredict, runSinglePredict]
-  );
-
-  const selectAsteroidById = useCallback(
-    (rowId) => {
-      const idx = dataset.findIndex((r) => r._rowIdx === rowId);
-      if (idx !== -1) selectAsteroid(idx);
-    },
-    [dataset, selectAsteroid]
+    [threshold, autoPredict, runSinglePredict]
   );
 
   const deleteAsteroid = useCallback(
     (rowId, e) => {
       if (e) e.stopPropagation();
-      const delIdx = dataset.findIndex((r) => r._rowIdx === rowId);
-      if (delIdx === -1) return;
+      const store = storeRef.current;
+      if (!store.deleteRow(rowId)) return;
 
-      const nextDataset = dataset.filter((r) => r._rowIdx !== rowId);
-      const nextPreds = { ...predictionsByIdx };
-      delete nextPreds[rowId];
-
-      setDataset(nextDataset);
-      setPredictionsByIdx(nextPreds);
+      setDatasetCount(store.activeCount);
       setTotalFileRows((prev) => Math.max(0, prev - 1));
       setHasDatasetEdits(true);
 
-      if (focusTarget?.type === "asteroid" && focusTarget.key === `row_${rowId}`) {
+      if (focusTarget?.type === "asteroid" && focusTarget.rowIdx === rowId) {
         setFocusTarget(null);
       }
 
-      if (nextDataset.length === 0) {
-        setSelectedIdx(0);
+      if (store.activeCount === 0) {
+        setSelectedIdx(-1);
         setIsCustom(true);
         setFormState(createCustomAsteroid());
         setActiveResult(null);
-        return;
-      }
-
-      if (!isCustom) {
-        if (delIdx === selectedIdx) {
-          const nextIdx = Math.min(delIdx, nextDataset.length - 1);
-          const nextItem = nextDataset[nextIdx];
-          setSelectedIdx(nextIdx);
-          setFormState({ ...nextItem });
-          const cached = nextPreds[nextItem._rowIdx];
-          if (cached) {
-            const pred = cached.probability >= threshold ? 1 : 0;
-            setActiveResult({
-              ...cached,
-              prediction: pred,
-              label: pred === 1 ? "PHA (Potentially Hazardous)" : "Non-PHA (Safe)",
-              threshold,
-            });
-          } else {
-            setActiveResult(null);
-          }
-        } else if (delIdx < selectedIdx) {
-          setSelectedIdx((prev) => Math.max(0, prev - 1));
+      } else if (!isCustom && rowId === selectedIdx) {
+        let nextIdx = store.findNextActiveIndex(rowId, 1);
+        if (nextIdx === -1) nextIdx = store.findNextActiveIndex(rowId, -1);
+        if (nextIdx !== -1) {
+          selectAsteroid(nextIdx);
         }
       }
+
+      setStoreSeq((s) => s + 1);
     },
-    [dataset, predictionsByIdx, isCustom, selectedIdx, threshold, focusTarget]
+    [isCustom, selectedIdx, focusTarget, selectAsteroid]
   );
 
   const handlePredictCurrent = useCallback(() => {
@@ -580,7 +713,7 @@ export default function SolarSystemExplorer() {
       const feats = item.features;
       const baseRestored = {
         name: item.name || "Custom Asteroid",
-        pha: item.actualPha ?? null,
+        pha: null,
       };
       for (const f of EDITABLE_ORBITAL_KEYS) {
         const v = feats[f];
@@ -596,35 +729,41 @@ export default function SolarSystemExplorer() {
         threshold,
       };
 
-      const matchIdx = dataset.findIndex((row) => {
-        if (row.name !== restored.name) return false;
-        return FEATURE_META.every((f) => {
-          const a = row[f.key];
-          const b = restored[f.key];
-          if (a === null || a === undefined || b === null || b === undefined) {
-            return (a ?? null) === (b ?? null);
-          }
+      const store = storeRef.current;
+      let matchIdx = -1;
+      for (let idx = 0; idx < Math.min(store.count, 50000); idx++) {
+        if (store.isDeleted(idx)) continue;
+        if (store.getName(idx) !== restored.name) continue;
+        const cand = store.getRow(idx);
+        const eq = EDITABLE_ORBITAL_KEYS.every((k) => {
+          const a = cand[k];
+          const b = restored[k];
+          if (a === null || b === null) return (a ?? null) === (b ?? null);
           return Math.abs(Number(a) - Number(b)) < 1e-6;
         });
-      });
+        if (eq) {
+          matchIdx = idx;
+          break;
+        }
+      }
 
       setErrorMsg("");
       if (matchIdx !== -1) {
-        const matched = dataset[matchIdx];
+        const matched = store.getRow(matchIdx);
         setIsCustom(false);
         setSelectedIdx(matchIdx);
-        setFormState({ ...matched });
-        setPredictionsByIdx((prev) => ({
-          ...prev,
-          [matched._rowIdx]: prev[matched._rowIdx] || resultObj,
-        }));
+        setFormState(matched);
+        if (store.getScore(matchIdx) === null) {
+          store.setScore(matchIdx, item.probability);
+          setStoreSeq((s) => s + 1);
+        }
         setActiveResult(resultObj);
-        setFocusTarget({ type: "asteroid", key: `row_${matched._rowIdx}` });
+        setFocusTarget({ type: "asteroid", rowIdx: matchIdx });
       } else {
         setIsCustom(true);
         setFormState({ ...restored, _rowIdx: null, _isCustom: true });
         setActiveResult(resultObj);
-        setFocusTarget({ type: "asteroid", key: "custom_draft" });
+        setFocusTarget({ type: "draft" });
       }
 
       camRef.current.panX = 0;
@@ -634,115 +773,177 @@ export default function SolarSystemExplorer() {
         setLeftOpen(false);
       }
     },
-    [dataset, threshold]
+    [threshold]
   );
 
-  // -------------------- CSV UPLOAD / DOWNLOAD / BATCH PREDICT --------------------
+  // -------------------- STREAMING CSV UPLOAD (NO ROW LIMIT) --------------------
   const handleFileUpload = async (file) => {
     if (!file) return;
     if (file.size > MAX_CSV_BYTES) {
-      setErrorMsg("Uploaded CSV exceeds the 1 GB maximum limit.");
+      setErrorMsg("Uploaded CSV exceeds the 2 GB maximum limit.");
       return;
     }
+
+    if (streamAbortRef.current) {
+      streamAbortRef.current.abort();
+    }
+    if (batchAbortRef.current) {
+      batchAbortRef.current.abort();
+    }
+    const controller = new AbortController();
+    streamAbortRef.current = controller;
+
     setCsvFile(file);
     setCsvFileName(file.name);
     setErrorMsg("");
     setCsvWarning("");
+    setParseProgress({ rowsParsed: 0, pct: 0 });
 
     try {
-      let text;
-      let isByteSlice = false;
-      if (file.size > 15 * 1024 * 1024) {
-        isByteSlice = true;
-        const sliceText = await file.slice(0, 12 * 1024 * 1024).text();
-        const lastNewline = sliceText.lastIndexOf("\n");
-        text = lastNewline > 0 ? sliceText.slice(0, lastNewline) : sliceText;
-      } else {
-        text = await file.text();
-      }
+      const parsed = await parseCSVFileStream(file, {
+        signal: controller.signal,
+        onProgress: (p) => setParseProgress(p),
+      });
 
-      const parsed = parseCSV(text, MAX_BROWSER_ROWS);
+      if (parsed.aborted) return;
+
       if (parsed.missingColumns?.length > 0) {
         setErrorMsg(
           `Uploaded CSV is missing required column(s): ${parsed.missingColumns.join(", ")}. Required: ${EDITABLE_ORBITAL_KEYS.join(", ")}.`
         );
         return;
       }
-      if (!parsed.rows.length) {
+
+      const nextStore = parsed.store;
+      if (!nextStore || nextStore.count === 0) {
         setErrorMsg("Could not find valid rows in the uploaded CSV.");
         return;
       }
 
-      nextRowIdRef.current = parsed.rows.length;
-      setDataset(parsed.rows);
-      setTotalFileRows(isByteSlice ? Math.max(parsed.totalRows, parsed.rows.length) : parsed.totalRows);
-      setPredictionsByIdx({});
+      storeRef.current = nextStore;
+      needsFullUploadRef.current = true;
+      setDatasetCount(nextStore.activeCount);
+      setTotalFileRows(nextStore.count);
       setHasDatasetEdits(false);
       setInspectedPlanet(null);
       setFocusTarget(null);
+      setCatalogLimit(200);
       setIsCustom(false);
-      setSelectedIdx(0);
-      setFormState({ ...parsed.rows[0] });
+
+      const firstIdx = nextStore.findFirstActiveIndex();
+      setSelectedIdx(firstIdx);
+      setFormState(firstIdx !== -1 ? nextStore.getRow(firstIdx) : createCustomAsteroid());
       setActiveResult(null);
       setCsvWarning(parsed.warning || "");
+      setStoreSeq((s) => s + 1);
     } catch (err) {
-      setErrorMsg(`Failed to read CSV file: ${err.message}`);
+      if (err?.name !== "AbortError") {
+        setErrorMsg(`Failed to read CSV file: ${err.message}`);
+      }
+    } finally {
+      if (streamAbortRef.current === controller) {
+        streamAbortRef.current = null;
+        setParseProgress(null);
+      }
     }
   };
 
+  // -------------------- BATCH-WISE BINARY SCORING (EFFICIENT 1.6M+ MODEL INFERENCE) --------------------
   const handleBatchPredict = async () => {
-    if (dataset.length === 0) {
+    const store = storeRef.current;
+    if (store.activeCount === 0) {
       setErrorMsg("No asteroids in the loaded dataset to predict.");
       return;
     }
+
+    if (batchAbortRef.current) {
+      batchAbortRef.current.abort();
+    }
+    const controller = new AbortController();
+    batchAbortRef.current = controller;
+
     setBatchLoading(true);
     setErrorMsg("");
+
+    const activeIndices = collectActiveIndices(store);
+    const total = activeIndices.length;
+    const BATCH_SIZE = 40000;
+    const totalBatches = Math.max(1, Math.ceil(total / BATCH_SIZE));
+
     try {
-      const blob = hasDatasetEdits
-        ? new Blob([buildCsvFromDataset(dataset)], { type: "text/csv" })
-        : csvFile || new Blob([SAMPLE_CSV_TEXT], { type: "text/csv" });
-      const formData = new FormData();
-      formData.append("file", blob, csvFile ? csvFile.name : "sample_asteroids.csv");
-      formData.append("threshold", String(threshold));
-      formData.append("max_results", String(MAX_BROWSER_ROWS));
+      setBatchProgress({ scored: 0, total, pct: 0, batchNum: 0, totalBatches });
 
-      const res = await fetch(`${resolvedApiBase}/api/predict-csv`, {
-        method: "POST",
-        body: formData,
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || "Batch CSV prediction failed");
-      }
+      for (let batchNum = 1, start = 0; start < total; start += BATCH_SIZE, batchNum++) {
+        if (controller.signal.aborted) break;
 
-      const nextMap = {};
-      (data.results || []).forEach((r) => {
-        const targetRow = dataset[r.index];
-        if (!targetRow) return;
-        nextMap[targetRow._rowIdx] = {
-          probability: r.probability,
-          prediction: r.prediction,
-          label: r.prediction === 1 ? "PHA (Potentially Hazardous)" : "Non-PHA (Safe)",
-          threshold: data.threshold,
-        };
-      });
-      setPredictionsByIdx(nextMap);
-      if (typeof data.count === "number") {
-        setTotalFileRows(data.count);
+        const batchCount = Math.min(BATCH_SIZE, total - start);
+        const batchBuf = buildBinaryBatchBuffer(store, activeIndices, start, batchCount);
+
+        const res = await fetch(
+          `${resolvedApiBase}/api/predict-batch?threshold=${encodeURIComponent(threshold)}`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/octet-stream" },
+            body: batchBuf,
+            signal: controller.signal,
+          }
+        );
+
+        if (!res.ok) {
+          let errText = "Batch prediction failed";
+          try {
+            const errJson = await res.json();
+            if (errJson?.error) errText = errJson.error;
+          } catch {
+            // ignore parse errors
+          }
+          throw new Error(errText);
+        }
+
+        const resBuf = await res.arrayBuffer();
+        const probs = new Float32Array(resBuf);
+        const limit = Math.min(batchCount, probs.length);
+        for (let k = 0; k < limit; k++) {
+          store.scores[activeIndices[start + k]] = probs[k];
+        }
+
+        const end = start + batchCount;
+        setBatchProgress({
+          scored: end,
+          total,
+          pct: Math.round((end / total) * 100),
+          batchNum,
+          totalBatches,
+        });
+        setStoreSeq((s) => s + 1);
+
+        if (!isCustom && selectedIdx >= 0) {
+          const curProb = store.getScore(selectedIdx);
+          if (curProb !== null) {
+            const pred = curProb >= threshold ? 1 : 0;
+            setActiveResult({
+              probability: curProb,
+              prediction: pred,
+              label: pred === 1 ? "PHA (Potentially Hazardous)" : "Non-PHA (Safe)",
+              threshold,
+            });
+          }
+        }
       }
-      if (Array.isArray(data.warnings) && data.warnings.length > 0) {
-        setCsvWarning(data.warnings.join(" "));
-      }
-      const cur = nextMap[dataset[selectedIdx]?._rowIdx];
-      if (!isCustom && cur) setActiveResult(cur);
     } catch (err) {
-      setErrorMsg(
-        err.message === "Failed to fetch"
-          ? `Cannot reach backend at ${resolvedApiBase} (Render free services may take ~30s to wake up).`
-          : err.message
-      );
+      if (err?.name !== "AbortError") {
+        setErrorMsg(
+          err.message === "Failed to fetch"
+            ? `Cannot reach backend at ${resolvedApiBase} (Render free services may take ~30s to wake up).`
+            : err.message
+        );
+      }
     } finally {
-      setBatchLoading(false);
+      if (batchAbortRef.current === controller) {
+        batchAbortRef.current = null;
+        setBatchLoading(false);
+        setBatchProgress(null);
+      }
     }
   };
 
@@ -781,7 +982,7 @@ export default function SolarSystemExplorer() {
     }
   };
 
-  // -------------------- SOLAR SYSTEM ASSETS & FILTERED DATA --------------------
+  // -------------------- SOLAR SYSTEM ASSETS --------------------
   const populations = useMemo(() => createAsteroidBeltPopulations(), []);
   const starfield = useMemo(() => createStarfield(260), []);
   const planetOrbitCurves = useMemo(
@@ -795,50 +996,7 @@ export default function SolarSystemExplorer() {
     [activeElements]
   );
 
-  const preparedDataset = useMemo(() => {
-    const list = [];
-    for (const row of dataset) {
-      const el = buildAsteroidOrbitalElements(row);
-      if (!el.hasValidOrbit) continue;
-      const isSelected = !isCustom && formState && formState._rowIdx === row._rowIdx;
-      list.push({
-        key: `row_${row._rowIdx}`,
-        row,
-        el,
-        isSelected,
-        orbitPts: null,
-      });
-    }
-    if (isCustom && activeElements.hasValidOrbit) {
-      list.unshift({
-        key: "custom_draft",
-        row: { ...formState, name: formState?.name || "Custom Asteroid" },
-        el: activeElements,
-        isSelected: true,
-        isDraft: true,
-        orbitPts: null,
-      });
-    }
-    return list;
-  }, [dataset, isCustom, formState, activeElements]);
-
-  const filteredPrepared = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    return preparedDataset.filter((item) => {
-      const { row } = item;
-      if (q && !`${row.name || ""} ${row.class || ""}`.toLowerCase().includes(q)) {
-        return false;
-      }
-      const predObj = !item.isDraft ? predictionsByIdx[row._rowIdx] : activeResult;
-      const risk = getAsteroidRiskState(row, predObj, threshold);
-      if (popFilter === "pha") return risk.isPha;
-      if (popFilter === "neo") return Number(row.neo) === 1;
-      if (popFilter === "safe") return !risk.isPha;
-      return true;
-    });
-  }, [preparedDataset, searchQuery, popFilter, predictionsByIdx, threshold, activeResult]);
-
-  // -------------------- KEYBOARD SHORTCUTS & RESIZE --------------------
+  // -------------------- KEYBOARD SHORTCUTS & 3-CANVAS RESIZE --------------------
   useEffect(() => {
     const onKeyDown = (e) => {
       const tag = document.activeElement?.tagName;
@@ -852,39 +1010,47 @@ export default function SolarSystemExplorer() {
         e.preventDefault();
         setIsPlaying((p) => !p);
       } else if (e.key === "ArrowRight") {
-        selectAsteroid(isCustom ? selectedIdx : Math.min(dataset.length - 1, selectedIdx + 1));
+        const next = storeRef.current.findNextActiveIndex(selectedIdx, 1);
+        if (next !== -1) selectAsteroid(next);
       } else if (e.key === "ArrowLeft") {
-        selectAsteroid(isCustom ? selectedIdx : Math.max(0, selectedIdx - 1));
+        const prev = storeRef.current.findNextActiveIndex(selectedIdx, -1);
+        if (prev !== -1) selectAsteroid(prev);
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [dataset.length, selectedIdx, isCustom, selectAsteroid]);
+  }, [selectedIdx, selectAsteroid]);
 
   useEffect(() => {
-    const canvas = canvasRef.current;
-    if (!canvas) return undefined;
+    const fgCanvas = fgCanvasRef.current;
+    const bgCanvas = bgCanvasRef.current;
+    const glCanvas = glCanvasRef.current;
+    if (!fgCanvas || !bgCanvas || !glCanvas) return undefined;
 
     const resize = () => {
-      const rect = canvas.getBoundingClientRect();
+      const rect = fgCanvas.getBoundingClientRect();
       if (!rect.width || !rect.height) return;
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      canvas.width = Math.round(rect.width * dpr);
-      canvas.height = Math.round(rect.height * dpr);
+      const pw = Math.round(rect.width * dpr);
+      const ph = Math.round(rect.height * dpr);
+      for (const c of [bgCanvas, glCanvas, fgCanvas]) {
+        c.width = pw;
+        c.height = ph;
+      }
       viewportRef.current = { width: rect.width, height: rect.height };
     };
 
     resize();
     if (typeof ResizeObserver !== "undefined") {
       const observer = new ResizeObserver(resize);
-      observer.observe(canvas);
+      observer.observe(fgCanvas);
       return () => observer.disconnect();
     }
     window.addEventListener("resize", resize);
     return () => window.removeEventListener("resize", resize);
   }, []);
 
-  // -------------------- 60 FPS 3D CANVAS RENDER LOOP --------------------
+  // -------------------- UNIFIED 60 FPS RENDER LOOP (2D BG + WEBGL 1.6M + 2D FG) --------------------
   const renderStateRef = useRef({});
   renderStateRef.current = {
     isPlaying,
@@ -900,10 +1066,12 @@ export default function SolarSystemExplorer() {
     activeElements,
     activeOrbitCurve,
     activeResult,
-    filteredPrepared,
-    predictionsByIdx,
+    formState,
+    selectedIdx,
+    isCustom,
     threshold,
     hoveredTarget,
+    catalogState,
   };
 
   useEffect(() => {
@@ -926,62 +1094,68 @@ export default function SolarSystemExplorer() {
       }
 
       const simDays = simDaysRef.current;
-      const canvas = canvasRef.current;
-      if (canvas) {
-        const ctx = canvas.getContext("2d");
-        const vp = viewportRef.current;
-        const dpr = canvas.width / Math.max(1, vp.width);
-        ctx.save();
-        ctx.scale(dpr, dpr);
-        ctx.clearRect(0, 0, vp.width, vp.height);
-        ctx.fillStyle = "#020202";
-        ctx.fillRect(0, 0, vp.width, vp.height);
+      const bgCanvas = bgCanvasRef.current;
+      const fgCanvas = fgCanvasRef.current;
+      const glCanvas = glCanvasRef.current;
+      const store = storeRef.current;
 
+      if (bgCanvas && fgCanvas && glCanvas) {
+        const vp = viewportRef.current;
+        const dpr = fgCanvas.width / Math.max(1, vp.width);
         const rawCam = camRef.current;
         const maxWorldR = s.scaleMode === "balanced" ? mapRadiusAU(32.0, "balanced") : 31.0;
         const baseScale = (Math.min(vp.width, vp.height) * 0.42) / maxWorldR;
         const cam = { ...rawCam, baseScale };
 
+        // Track focused planet or target asteroid across all 3 layers identically
         if (s.focusTarget) {
           let trackVec = null;
           if (s.focusTarget.type === "planet") {
             const foundP = PLANETS.find((p) => p.id === s.focusTarget.id);
             if (foundP) trackVec = keplerianToHeliocentricAU(foundP, simDays);
-          } else if (s.focusTarget.type === "asteroid") {
-            const foundA = s.filteredPrepared.find((it) => it.key === s.focusTarget.key);
-            if (foundA) trackVec = keplerianToHeliocentricAU(foundA.el, simDays);
-            else if (s.activeElements.hasValidOrbit) trackVec = keplerianToHeliocentricAU(s.activeElements, simDays);
+          } else if (s.focusTarget.type === "asteroid" && s.focusTarget.rowIdx >= 0) {
+            const row = store.getRow(s.focusTarget.rowIdx);
+            const el = buildAsteroidOrbitalElements(row);
+            if (el.hasValidOrbit) trackVec = keplerianToHeliocentricAU(el, simDays);
+          } else if (s.activeElements.hasValidOrbit) {
+            trackVec = keplerianToHeliocentricAU(s.activeElements, simDays);
           }
           if (trackVec) {
             const mappedTrack = mapRadialVec(trackVec, s.scaleMode);
-            const noPanCam = { ...cam, panX: 0, panY: 0 };
-            const trackedProj = projectWorldPoint(mappedTrack, noPanCam, vp);
+            const trackedProj = projectWorldPoint(mappedTrack, { ...cam, panX: 0, panY: 0 }, vp);
             cam.panX = vp.width * 0.5 - trackedProj.sx + rawCam.panX;
             cam.panY = vp.height * 0.5 - trackedProj.sy + rawCam.panY;
           }
         }
 
+        // -------- LAYER 1: 2D BACKGROUND (Stars, Rings, Belt Swarm, Orbits) --------
+        const bgCtx = bgCanvas.getContext("2d");
+        bgCtx.save();
+        bgCtx.scale(dpr, dpr);
+        bgCtx.fillStyle = "#020202";
+        bgCtx.fillRect(0, 0, vp.width, vp.height);
+
         for (let k = 0; k < starfield.length; k++) {
           const st = starfield[k];
-          ctx.fillStyle = `rgba(255, 255, 255, ${st.alpha})`;
-          ctx.fillRect(st.nx * vp.width, st.ny * vp.height, st.r, st.r);
+          bgCtx.fillStyle = `rgba(255, 255, 255, ${st.alpha})`;
+          bgCtx.fillRect(st.nx * vp.width, st.ny * vp.height, st.r, st.r);
         }
 
         const ringsAU = s.scaleMode === "balanced" ? SCALE_RINGS_BALANCED : SCALE_RINGS_LINEAR;
         for (const au of ringsAU) {
           const dispR = mapRadiusAU(au, s.scaleMode);
-          ctx.beginPath();
-          ctx.strokeStyle = "rgba(255,255,255,0.035)";
-          ctx.lineWidth = 1;
+          bgCtx.beginPath();
+          bgCtx.strokeStyle = "rgba(255,255,255,0.035)";
+          bgCtx.lineWidth = 1;
           const segs = 72;
           for (let idx = 0; idx < segs; idx++) {
-            const ang = (Math.PI * 2 * idx) / segs;
+            const ang = (TWO_PI * idx) / segs;
             const p = projectWorldPoint({ x: dispR * Math.cos(ang), y: dispR * Math.sin(ang), z: 0 }, cam, vp);
-            if (idx === 0) ctx.moveTo(p.sx, p.sy);
-            else ctx.lineTo(p.sx, p.sy);
+            if (idx === 0) bgCtx.moveTo(p.sx, p.sy);
+            else bgCtx.lineTo(p.sx, p.sy);
           }
-          ctx.closePath();
-          ctx.stroke();
+          bgCtx.closePath();
+          bgCtx.stroke();
         }
 
         if (s.showBeltCloud) {
@@ -989,23 +1163,23 @@ export default function SolarSystemExplorer() {
             const p3d = keplerianToHeliocentricAU(pt, simDays);
             if (!p3d) continue;
             const proj = projectWorldPoint(mapRadialVec(p3d, s.scaleMode), cam, vp);
-            const sz = Math.min(1.2, pt.size);
-            ctx.fillStyle = `rgba(210, 214, 220, ${pt.alpha})`;
-            ctx.fillRect(proj.sx - sz * 0.5, proj.sy - sz * 0.5, sz, sz);
+            const sz = Math.min(1.15, pt.size);
+            bgCtx.fillStyle = `rgba(210, 214, 220, ${pt.alpha})`;
+            bgCtx.fillRect(proj.sx - sz * 0.5, proj.sy - sz * 0.5, sz, sz);
           }
           for (const pt of populations.trojans) {
             const p3d = keplerianToHeliocentricAU(pt, simDays);
             if (!p3d) continue;
             const proj = projectWorldPoint(mapRadialVec(p3d, s.scaleMode), cam, vp);
-            ctx.fillStyle = `rgba(253, 186, 116, ${pt.alpha})`;
-            ctx.fillRect(proj.sx - 0.55, proj.sy - 0.55, 1.1, 1.1);
+            bgCtx.fillStyle = `rgba(253, 186, 116, ${pt.alpha})`;
+            bgCtx.fillRect(proj.sx - 0.55, proj.sy - 0.55, 1.1, 1.1);
           }
           for (const pt of populations.outerKuiper) {
             const p3d = keplerianToHeliocentricAU(pt, simDays);
             if (!p3d) continue;
             const proj = projectWorldPoint(mapRadialVec(p3d, s.scaleMode), cam, vp);
-            ctx.fillStyle = `rgba(147, 197, 253, ${pt.alpha})`;
-            ctx.fillRect(proj.sx - 0.55, proj.sy - 0.55, 1.1, 1.1);
+            bgCtx.fillStyle = `rgba(147, 197, 253, ${pt.alpha})`;
+            bgCtx.fillRect(proj.sx - 0.55, proj.sy - 0.55, 1.1, 1.1);
           }
         }
 
@@ -1014,7 +1188,7 @@ export default function SolarSystemExplorer() {
             const pl = PLANETS[idx];
             const isHighlighted = s.inspectedPlanet?.id === pl.id;
             drawProjectedOrbitCurve(
-              ctx,
+              bgCtx,
               planetOrbitCurves[idx].points,
               s.scaleMode,
               cam,
@@ -1025,28 +1199,32 @@ export default function SolarSystemExplorer() {
           }
         }
 
-        if (s.showDatasetOrbits) {
-          const limit = Math.min(s.filteredPrepared.length, 70);
-          for (let idx = 0; idx < limit; idx++) {
-            const item = s.filteredPrepared[idx];
-            if (item.isSelected) continue;
-            if (!item.orbitPts) {
-              item.orbitPts = sampleOrbitPath3D(item.el, 56);
+        if (s.showDatasetOrbits && s.catalogState?.previewItems) {
+          const preview = s.catalogState.previewItems;
+          const limit = Math.min(preview.length, 64);
+          for (let k = 0; k < limit; k++) {
+            const item = preview[k];
+            if (!s.isCustom && item.idx === s.selectedIdx) continue;
+            if (!item._orbitPts) {
+              item._orbitPts = sampleOrbitPath3D(buildAsteroidOrbitalElements(store.getRow(item.idx)), 52);
             }
-            const predObj = !item.isDraft ? s.predictionsByIdx[item.row._rowIdx] : s.activeResult;
-            const risk = getAsteroidRiskState(item.row, predObj, s.threshold);
             drawProjectedOrbitCurve(
-              ctx,
-              item.orbitPts,
+              bgCtx,
+              item._orbitPts,
               s.scaleMode,
               cam,
               vp,
-              risk.isPha ? "rgba(239, 68, 68, 0.25)" : "rgba(163, 163, 163, 0.16)",
+              item.isPha
+                ? "rgba(239, 68, 68, 0.25)"
+                : item.isSafe
+                ? "rgba(34, 197, 94, 0.20)"
+                : "rgba(163, 163, 163, 0.16)",
               0.85
             );
           }
         }
 
+        // Selected / Custom Target Orbit Curve (PHA/Safe colors strictly from model prediction)
         const activePred = s.activeResult;
         const activeColor = activePred
           ? activePred.probability >= s.threshold
@@ -1054,32 +1232,82 @@ export default function SolarSystemExplorer() {
             : "#22c55e"
           : s.activeElements.crossesEarth
           ? "#f97316"
-          : "#22c55e";
+          : Number(s.formState?.neo) === 1
+          ? "#f59e0b"
+          : "#94a3b8";
 
         if (s.activeElements.hasValidOrbit && s.activeOrbitCurve.length > 0) {
-          drawProjectedOrbitCurve(ctx, s.activeOrbitCurve, s.scaleMode, cam, vp, activeColor, 2.0);
+          drawProjectedOrbitCurve(bgCtx, s.activeOrbitCurve, s.scaleMode, cam, vp, activeColor, 1.9);
           const qProj = projectWorldPoint(mapRadialVec(s.activeOrbitCurve[0], s.scaleMode), cam, vp);
           const adProj = projectWorldPoint(
             mapRadialVec(s.activeOrbitCurve[Math.floor(s.activeOrbitCurve.length / 2)], s.scaleMode),
             cam,
             vp
           );
-          ctx.fillStyle = "rgba(255,255,255,0.65)";
-          ctx.fillRect(qProj.sx - 2, qProj.sy - 2, 4, 4);
-          ctx.fillStyle = "rgba(160,160,160,0.55)";
-          ctx.fillRect(adProj.sx - 1.5, adProj.sy - 1.5, 3, 3);
+          bgCtx.fillStyle = "rgba(255,255,255,0.65)";
+          bgCtx.fillRect(qProj.sx - 2, qProj.sy - 2, 4, 4);
+          bgCtx.fillStyle = "rgba(160,160,160,0.55)";
+          bgCtx.fillRect(adProj.sx - 1.5, adProj.sy - 1.5, 3, 3);
           if (s.showLabels) {
-            ctx.font = "10px ui-monospace, SFMono-Regular, Menlo, monospace";
-            ctx.fillStyle = "rgba(220,220,220,0.7)";
-            ctx.fillText(`q ${s.activeElements.q.toFixed(2)}`, qProj.sx + 5, qProj.sy - 3);
+            bgCtx.font = "10px ui-monospace, SFMono-Regular, Menlo, monospace";
+            bgCtx.fillStyle = "rgba(220,220,220,0.7)";
+            bgCtx.fillText(`q ${s.activeElements.q.toFixed(2)}`, qProj.sx + 5, qProj.sy - 3);
+          }
+        }
+        bgCtx.restore();
+
+        // -------- LAYER 2: WEBGL GPU POINT CLOUD (ALL 1.6M+ FILTERED ASTEROIDS) --------
+        const gl = glRendererRef.current;
+        const filteredTotal = s.catalogState?.filteredValidTotal || 0;
+        const pointSizeCss = filteredTotal > 50000 ? 1.25 : filteredTotal > 500 ? 1.65 : 2.3;
+        const pointAlpha = filteredTotal > 50000 ? 0.48 : filteredTotal > 500 ? 0.78 : 0.94;
+
+        if (gl) {
+          gl.render({
+            widthPx: glCanvas.width,
+            heightPx: glCanvas.height,
+            vpWidth: vp.width,
+            vpHeight: vp.height,
+            dpr,
+            simDays,
+            balanced: s.scaleMode === "balanced",
+            camera: cam,
+            pointSizeCss,
+            alpha: pointAlpha,
+          });
+        }
+
+        // -------- LAYER 3: 2D FOREGROUND (Sun, Planets, Target Reticle, Fallback Dots) --------
+        const fgCtx = fgCanvas.getContext("2d");
+        fgCtx.save();
+        fgCtx.scale(dpr, dpr);
+        fgCtx.clearRect(0, 0, vp.width, vp.height);
+
+        // Graceful Canvas 2D fallback only if WebGL is unavailable
+        if (!gl && store.count > 0) {
+          const stride = Math.max(1, Math.ceil(store.count / 12000));
+          const sz = filteredTotal > 500 ? 1.5 : 2.1;
+          for (let idx = 0; idx < store.count; idx += stride) {
+            const st = store.visState[idx];
+            if (st === 0) continue;
+            const pos = keplerianToHeliocentricAU(
+              buildAsteroidOrbitalElements(store.getRow(idx)),
+              simDays
+            );
+            if (!pos) continue;
+            const proj = projectWorldPoint(mapRadialVec(pos, s.scaleMode), cam, vp);
+            fgCtx.fillStyle =
+              st === 4 ? "#ef4444" : st === 3 ? "#22c55e" : st === 2 ? "#f59e0b" : "#94a3b8";
+            fgCtx.fillRect(proj.sx - sz * 0.5, proj.sy - sz * 0.5, sz, sz);
           }
         }
 
         const hits = [];
 
+        // Sun
         const sunProj = projectWorldPoint({ x: 0, y: 0, z: 0 }, cam, vp);
         const sunR = Math.max(4.5, Math.min(9.5, 5.5 * Math.sqrt(rawCam.zoom)));
-        drawSunGlow(ctx, sunProj.sx, sunProj.sy, sunR);
+        drawSunGlow(fgCtx, sunProj.sx, sunProj.sy, sunR);
         hits.push({
           type: "sun",
           id: "sun",
@@ -1089,11 +1317,12 @@ export default function SolarSystemExplorer() {
           radius: sunR + 5,
         });
         if (s.showLabels) {
-          ctx.font = "10px ui-monospace, SFMono-Regular, Menlo, monospace";
-          ctx.fillStyle = "rgba(254, 240, 138, 0.85)";
-          ctx.fillText("Sun", sunProj.sx + sunR + 4, sunProj.sy - 4);
+          fgCtx.font = "10px ui-monospace, SFMono-Regular, Menlo, monospace";
+          fgCtx.fillStyle = "rgba(254, 240, 138, 0.85)";
+          fgCtx.fillText("Sun", sunProj.sx + sunR + 4, sunProj.sy - 4);
         }
 
+        // Planets
         for (const pl of PLANETS) {
           const pos = keplerianToHeliocentricAU(pl, simDays);
           if (!pos) continue;
@@ -1103,30 +1332,30 @@ export default function SolarSystemExplorer() {
           const isHoveredPlanet = s.hoveredTarget?.type === "planet" && s.hoveredTarget.id === pl.id;
 
           if (pl.hasRings) {
-            ctx.beginPath();
-            ctx.ellipse(proj.sx, proj.sy, r * 2.1, r * 0.78, -0.35, 0, Math.PI * 2);
-            ctx.strokeStyle = "rgba(252, 211, 77, 0.65)";
-            ctx.lineWidth = 1.4;
-            ctx.stroke();
+            fgCtx.beginPath();
+            fgCtx.ellipse(proj.sx, proj.sy, r * 2.1, r * 0.78, -0.35, 0, Math.PI * 2);
+            fgCtx.strokeStyle = "rgba(252, 211, 77, 0.65)";
+            fgCtx.lineWidth = 1.4;
+            fgCtx.stroke();
           }
 
           if (isSelectedPlanet || isHoveredPlanet) {
-            ctx.beginPath();
-            ctx.arc(proj.sx, proj.sy, r + 5, 0, Math.PI * 2);
-            ctx.strokeStyle = "#ffffff";
-            ctx.lineWidth = 1.25;
-            ctx.stroke();
+            fgCtx.beginPath();
+            fgCtx.arc(proj.sx, proj.sy, r + 5, 0, Math.PI * 2);
+            fgCtx.strokeStyle = "#ffffff";
+            fgCtx.lineWidth = 1.25;
+            fgCtx.stroke();
           }
 
-          ctx.beginPath();
-          ctx.arc(proj.sx, proj.sy, r, 0, Math.PI * 2);
-          ctx.fillStyle = pl.color;
-          ctx.fill();
+          fgCtx.beginPath();
+          fgCtx.arc(proj.sx, proj.sy, r, 0, Math.PI * 2);
+          fgCtx.fillStyle = pl.color;
+          fgCtx.fill();
 
           if (s.showLabels) {
-            ctx.font = "10px ui-monospace, SFMono-Regular, Menlo, monospace";
-            ctx.fillStyle = isSelectedPlanet ? "#ffffff" : "rgba(220, 220, 220, 0.85)";
-            ctx.fillText(pl.name, proj.sx + r + 5, proj.sy + 3);
+            fgCtx.font = "10px ui-monospace, SFMono-Regular, Menlo, monospace";
+            fgCtx.fillStyle = isSelectedPlanet ? "#ffffff" : "rgba(220, 220, 220, 0.85)";
+            fgCtx.fillText(pl.name, proj.sx + r + 5, proj.sy + 3);
           }
 
           hits.push({
@@ -1140,71 +1369,50 @@ export default function SolarSystemExplorer() {
           });
         }
 
-        const maxDots = Math.min(s.filteredPrepared.length, 6000);
-        const dotSize = maxDots > 500 ? 1.5 : 2.1;
-        const dotHalf = dotSize * 0.5;
-        const strokeItems = [];
-        ctx.save();
-        ctx.globalAlpha = maxDots > 500 ? 0.78 : 0.94;
-        for (let idx = 0; idx < maxDots; idx++) {
-          const item = s.filteredPrepared[idx];
-          const pos = keplerianToHeliocentricAU(item.el, simDays);
-          if (!pos) continue;
-          const proj = projectWorldPoint(mapRadialVec(pos, s.scaleMode), cam, vp);
-          const predObj = !item.isDraft ? s.predictionsByIdx[item.row._rowIdx] : s.activeResult;
-          const risk = getAsteroidRiskState(item.row, predObj, s.threshold);
-          const isSel = item.isSelected && !s.inspectedPlanet;
-          const isHov = s.hoveredTarget?.type === "asteroid" && s.hoveredTarget.key === item.key;
+        // Active / Selected Target Asteroid Marker & Label
+        if (s.activeElements.hasValidOrbit && !s.inspectedPlanet) {
+          const astPos = keplerianToHeliocentricAU(s.activeElements, simDays);
+          if (astPos) {
+            const proj = projectWorldPoint(mapRadialVec(astPos, s.scaleMode), cam, vp);
+            const dotR = 3.0;
+            fgCtx.beginPath();
+            fgCtx.arc(proj.sx, proj.sy, dotR + 4.5, 0, Math.PI * 2);
+            fgCtx.strokeStyle = "#ffffff";
+            fgCtx.lineWidth = 1.4;
+            fgCtx.stroke();
 
-          hits.push({
-            type: "asteroid",
-            key: item.key,
-            rowIdx: item.row._rowIdx,
-            isDraft: item.isDraft,
-            name: item.row.name,
-            orbitClass: item.el.class,
-            q: item.el.q,
-            risk,
-            sx: proj.sx,
-            sy: proj.sy,
-            radius: isSel ? 8 : 4,
-          });
+            fgCtx.beginPath();
+            fgCtx.arc(proj.sx, proj.sy, dotR, 0, Math.PI * 2);
+            fgCtx.fillStyle = activeColor;
+            fgCtx.fill();
 
-          if (isSel || isHov || risk.isPha) {
-            strokeItems.push({ item, proj, risk, isSel, isHov });
-          } else {
-            ctx.fillStyle = risk.color;
-            ctx.fillRect(proj.sx - dotHalf, proj.sy - dotHalf, dotSize, dotSize);
+            if (s.showLabels && s.formState?.name) {
+              fgCtx.font = "600 11px ui-monospace, SFMono-Regular, Menlo, monospace";
+              fgCtx.fillStyle = "#ffffff";
+              fgCtx.fillText(s.formState.name, proj.sx + dotR + 6, proj.sy + 4);
+            }
           }
         }
-        ctx.restore();
 
-        for (const st of strokeItems) {
-          const { item, proj, risk, isSel, isHov } = st;
-          const dotR = isSel ? 3.0 : risk.isPha ? (maxDots > 500 ? 1.7 : 2.2) : 2.4;
-
-          if (isSel || isHov) {
-            ctx.beginPath();
-            ctx.arc(proj.sx, proj.sy, dotR + 4.5, 0, Math.PI * 2);
-            ctx.strokeStyle = isSel ? "#ffffff" : "rgba(255,255,255,0.65)";
-            ctx.lineWidth = isSel ? 1.4 : 1.0;
-            ctx.stroke();
-          }
-
-          ctx.beginPath();
-          ctx.arc(proj.sx, proj.sy, dotR, 0, Math.PI * 2);
-          ctx.fillStyle = risk.color;
-          ctx.fill();
-
-          if (s.showLabels && (isSel || isHov || (maxDots <= 40 && risk.isPha))) {
-            ctx.font = `${isSel ? "600 " : ""}11px ui-monospace, SFMono-Regular, Menlo, monospace`;
-            ctx.fillStyle = "#ffffff";
-            ctx.fillText(item.row.name, proj.sx + dotR + 6, proj.sy + 4);
+        // Hover ring if hovering another asteroid
+        if (s.hoveredTarget?.type === "asteroid" && (s.isCustom || s.hoveredTarget.rowIdx !== s.selectedIdx)) {
+          const hovRow = store.getRow(s.hoveredTarget.rowIdx);
+          const hovEl = buildAsteroidOrbitalElements(hovRow);
+          if (hovEl.hasValidOrbit) {
+            const hovPos = keplerianToHeliocentricAU(hovEl, simDays);
+            if (hovPos) {
+              const proj = projectWorldPoint(mapRadialVec(hovPos, s.scaleMode), cam, vp);
+              fgCtx.beginPath();
+              fgCtx.arc(proj.sx, proj.sy, 6.5, 0, Math.PI * 2);
+              fgCtx.strokeStyle = "rgba(255,255,255,0.65)";
+              fgCtx.lineWidth = 1.0;
+              fgCtx.stroke();
+            }
           }
         }
 
         hitTargetsRef.current = hits;
-        ctx.restore();
+        fgCtx.restore();
       }
 
       rafId = window.requestAnimationFrame(draw);
@@ -1216,7 +1424,7 @@ export default function SolarSystemExplorer() {
 
   // -------------------- WHEEL & POINTER INTERACTIONS --------------------
   useEffect(() => {
-    const canvas = canvasRef.current;
+    const canvas = fgCanvasRef.current;
     if (!canvas) return undefined;
     const onWheel = (e) => {
       e.preventDefault();
@@ -1229,23 +1437,65 @@ export default function SolarSystemExplorer() {
     return () => canvas.removeEventListener("wheel", onWheel);
   }, []);
 
-  const findNearestTarget = useCallback((lx, ly, isTouch = false) => {
-    const thresholdPx = isTouch ? 24 : 13;
-    let best = null;
-    let bestDist = Infinity;
-    for (const hit of hitTargetsRef.current) {
-      const d = Math.hypot(hit.sx - lx, hit.sy - ly);
-      const effectiveRadius = Math.max(thresholdPx, hit.radius || 8);
-      if (d <= effectiveRadius && d < bestDist) {
-        bestDist = d;
-        best = hit;
+  const getCurrentRenderCamera = useCallback(() => {
+    const vp = viewportRef.current;
+    const rawCam = camRef.current;
+    const maxWorldR = scaleMode === "balanced" ? mapRadiusAU(32.0, "balanced") : 31.0;
+    const baseScale = (Math.min(vp.width, vp.height) * 0.42) / maxWorldR;
+    const cam = { ...rawCam, baseScale };
+
+    if (focusTarget) {
+      let trackVec = null;
+      const simDays = simDaysRef.current;
+      if (focusTarget.type === "planet") {
+        const foundP = PLANETS.find((p) => p.id === focusTarget.id);
+        if (foundP) trackVec = keplerianToHeliocentricAU(foundP, simDays);
+      } else if (focusTarget.type === "asteroid" && focusTarget.rowIdx >= 0) {
+        const el = buildAsteroidOrbitalElements(storeRef.current.getRow(focusTarget.rowIdx));
+        if (el.hasValidOrbit) trackVec = keplerianToHeliocentricAU(el, simDays);
+      } else if (activeElements.hasValidOrbit) {
+        trackVec = keplerianToHeliocentricAU(activeElements, simDays);
+      }
+      if (trackVec) {
+        const mappedTrack = mapRadialVec(trackVec, scaleMode);
+        const trackedProj = projectWorldPoint(mappedTrack, { ...cam, panX: 0, panY: 0 }, vp);
+        cam.panX = vp.width * 0.5 - trackedProj.sx + rawCam.panX;
+        cam.panY = vp.height * 0.5 - trackedProj.sy + rawCam.panY;
       }
     }
-    return best;
-  }, []);
+    return cam;
+  }, [scaleMode, focusTarget, activeElements]);
+
+  const findNearestBody = useCallback(
+    (lx, ly, isTouch = false, allowFullStoreScan = true) => {
+      const thresholdPx = isTouch ? 24 : 13;
+      let best = null;
+      let bestDist = Infinity;
+      for (const hit of hitTargetsRef.current) {
+        const d = Math.hypot(hit.sx - lx, hit.sy - ly);
+        const effectiveRadius = Math.max(thresholdPx, hit.radius || 8);
+        if (d <= effectiveRadius && d < bestDist) {
+          bestDist = d;
+          best = hit;
+        }
+      }
+      if (best) return best;
+
+      const store = storeRef.current;
+      const vp = viewportRef.current;
+      const cam = getCurrentRenderCamera();
+      const simDays = simDaysRef.current;
+
+      if (allowFullStoreScan || store.count <= 15000) {
+        return pickNearestStoreAsteroid(store, simDays, cam, vp, scaleMode, lx, ly, thresholdPx);
+      }
+      return null;
+    },
+    [getCurrentRenderCamera, scaleMode]
+  );
 
   const handlePointerDown = (e) => {
-    const canvas = canvasRef.current;
+    const canvas = fgCanvasRef.current;
     if (!canvas) return;
     canvas.setPointerCapture?.(e.pointerId);
     const rect = canvas.getBoundingClientRect();
@@ -1276,7 +1526,7 @@ export default function SolarSystemExplorer() {
   };
 
   const handlePointerMove = (e) => {
-    const canvas = canvasRef.current;
+    const canvas = fgCanvasRef.current;
     if (!canvas) return;
     const rect = canvas.getBoundingClientRect();
     const lx = e.clientX - rect.left;
@@ -1324,7 +1574,7 @@ export default function SolarSystemExplorer() {
     }
 
     if (e.pointerType !== "touch") {
-      const hit = findNearestTarget(lx, ly, false);
+      const hit = findNearestBody(lx, ly, false, false);
       if (hit) {
         setHoveredTarget({ ...hit, lx, ly });
       } else if (hoveredTarget) {
@@ -1334,7 +1584,7 @@ export default function SolarSystemExplorer() {
   };
 
   const handlePointerUpOrCancel = (e) => {
-    const canvas = canvasRef.current;
+    const canvas = fgCanvasRef.current;
     if (canvas) canvas.releasePointerCapture?.(e.pointerId);
 
     const rect = canvas?.getBoundingClientRect();
@@ -1348,12 +1598,12 @@ export default function SolarSystemExplorer() {
     if (wasTap && e.button !== 2) {
       const lx = e.clientX - rect.left;
       const ly = e.clientY - rect.top;
-      const hit = findNearestTarget(lx, ly, e.pointerType === "touch");
+      const hit = findNearestBody(lx, ly, e.pointerType === "touch", true);
       if (hit) {
         if (hit.type === "asteroid") {
           setInspectedPlanet(null);
-          if (!hit.isDraft && hit.rowIdx !== null && hit.rowIdx !== undefined) {
-            selectAsteroidById(hit.rowIdx);
+          if (hit.rowIdx !== null && hit.rowIdx !== undefined) {
+            selectAsteroid(hit.rowIdx);
           }
           if (typeof window !== "undefined" && window.innerWidth < 1024) {
             setRightOpen(true);
@@ -1414,7 +1664,10 @@ export default function SolarSystemExplorer() {
       ? 1
       : 0
     : null;
-  const isTruncatedView = totalFileRows > dataset.length;
+
+  const store = storeRef.current;
+  const hasPrevRow = !isCustom && selectedIdx >= 0 && store.findNextActiveIndex(selectedIdx, -1) !== -1;
+  const hasNextRow = !isCustom && selectedIdx >= 0 && store.findNextActiveIndex(selectedIdx, 1) !== -1;
 
   const stackStatuses = [
     {
@@ -1525,7 +1778,7 @@ export default function SolarSystemExplorer() {
             </div>
             <p className="truncate font-mono tabular-nums text-[10px] text-neutral-400 sm:text-[11px]">
               Epoch {formatEpochDate(hudSimDays)} ({hudSimDays >= 0 ? "+" : ""}
-              {Math.round(hudSimDays)}d) · {filteredPrepared.length.toLocaleString()} shown
+              {Math.round(hudSimDays)}d) · {catalogState.filteredValidTotal.toLocaleString()} shown
               <span className="hidden md:inline">
                 {" "}· {csvFileName} ({totalFileRows.toLocaleString()} rows)
               </span>
@@ -1534,7 +1787,6 @@ export default function SolarSystemExplorer() {
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
-          {/* Stack / Server Settings Popover Trigger */}
           <button
             type="button"
             onClick={() => setServerMenuOpen((v) => !v)}
@@ -1546,7 +1798,7 @@ export default function SolarSystemExplorer() {
             title="Backend & ML Service Status / API Settings"
           >
             <span className={`h-1.5 w-1.5 rounded-full ${overallDot}`} />
-            <Server className="h-3 w-3 hidden sm:inline" />
+            <Server className="hidden h-3 w-3 sm:inline" />
             <span className="font-mono text-[10px]">
               {isStackReady ? "ML Ready" : isWaitingForStartup ? "Waking..." : health?.express === "ok" ? "Model Wait" : "API"}
             </span>
@@ -1581,7 +1833,9 @@ export default function SolarSystemExplorer() {
           >
             <PanelLeft className="h-3.5 w-3.5" />
             <span>Catalog</span>
-            <span className="font-mono text-[10px] opacity-80">({filteredPrepared.length})</span>
+            <span className="font-mono text-[10px] opacity-80">
+              ({catalogState.catalogMatchTotal.toLocaleString()})
+            </span>
           </button>
 
           <button
@@ -1620,13 +1874,13 @@ export default function SolarSystemExplorer() {
             </div>
 
             <div className="space-y-1.5 font-mono text-[11px]">
-              {stackStatuses.map((s) => (
-                <div key={s.label} className="flex items-center justify-between">
+              {stackStatuses.map((st) => (
+                <div key={st.label} className="flex items-center justify-between">
                   <span className="flex items-center gap-1.5 text-neutral-400">
-                    <span className={`h-1.5 w-1.5 rounded-full ${s.dot}`} />
-                    {s.label}
+                    <span className={`h-1.5 w-1.5 rounded-full ${st.dot}`} />
+                    {st.label}
                   </span>
-                  <span className={s.textClass}>{s.value}</span>
+                  <span className={st.textClass}>{st.value}</span>
                 </div>
               ))}
             </div>
@@ -1675,9 +1929,56 @@ export default function SolarSystemExplorer() {
 
       {/* ==================== MAIN 3D EXPLORER WORKSPACE ==================== */}
       <div className="relative flex-1 overflow-hidden">
-        {/* Floating Request Error / CSV Diff Alerts */}
-        {(errorMsg || csvWarning) && (
+        {/* Streaming CSV / Batch Scoring Progress + Request Error / Warning Banners */}
+        {(parseProgress || batchProgress || errorMsg || csvWarning) && (
           <div className="pointer-events-none fixed inset-x-0 top-14 z-30 flex flex-col items-center gap-2 px-3">
+            {parseProgress && (
+              <div className="pointer-events-auto w-full max-w-md rounded border border-[#3a3a3a] bg-[#0c0c0c]/95 p-2.5 text-xs text-neutral-200 shadow-lg backdrop-blur-md">
+                <div className="flex items-center justify-between gap-2 font-mono text-[11px]">
+                  <span>
+                    Streaming CSV... {parseProgress.pct}% ({parseProgress.rowsParsed.toLocaleString()} rows)
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => streamAbortRef.current?.abort()}
+                    className="rounded-[2px] border border-[#444] px-1.5 py-0.5 text-[10px] text-neutral-300 hover:border-red-600 hover:text-red-300"
+                  >
+                    Cancel
+                  </button>
+                </div>
+                <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-[2px] bg-[#1e1e1e]">
+                  <div
+                    className="h-full bg-white transition-all duration-150"
+                    style={{ width: `${parseProgress.pct}%` }}
+                  />
+                </div>
+              </div>
+            )}
+
+            {batchProgress && (
+              <div className="pointer-events-auto w-full max-w-md rounded border border-[#3a3a3a] bg-[#0c0c0c]/95 p-2.5 text-xs text-neutral-200 shadow-lg backdrop-blur-md">
+                <div className="flex items-center justify-between gap-2 font-mono text-[11px]">
+                  <span>
+                    Scoring batch {batchProgress.batchNum}/{batchProgress.totalBatches} · {batchProgress.pct}% (
+                    {batchProgress.scored.toLocaleString()} / {batchProgress.total.toLocaleString()})
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => batchAbortRef.current?.abort()}
+                    className="rounded-[2px] border border-[#444] px-1.5 py-0.5 text-[10px] text-neutral-300 hover:border-red-600 hover:text-red-300"
+                  >
+                    Cancel
+                  </button>
+                </div>
+                <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-[2px] bg-[#1e1e1e]">
+                  <div
+                    className="h-full bg-white transition-all duration-150"
+                    style={{ width: `${batchProgress.pct}%` }}
+                  />
+                </div>
+              </div>
+            )}
+
             {errorMsg && (
               <div className="pointer-events-auto flex w-full max-w-xl items-start justify-between gap-2 rounded border border-red-800/80 bg-[#140505]/95 p-2.5 text-xs text-red-200 shadow-lg backdrop-blur-md">
                 <div className="flex items-start gap-2">
@@ -1693,6 +1994,7 @@ export default function SolarSystemExplorer() {
                 </button>
               </div>
             )}
+
             {csvWarning && (
               <div className="pointer-events-auto flex w-full max-w-xl items-start justify-between gap-2 rounded border border-amber-700/70 bg-[#140e04]/95 p-2.5 text-xs text-amber-200 shadow-lg backdrop-blur-md">
                 <div className="flex items-start gap-2">
@@ -1711,15 +2013,17 @@ export default function SolarSystemExplorer() {
           </div>
         )}
 
-        {/* Full-Bleed Interactive Solar System Canvas */}
+        {/* 3-Layer Synchronized Viewport: 2D Background + WebGL 1.6M Point Cloud + 2D Interactive Foreground */}
+        <canvas ref={bgCanvasRef} className="pointer-events-none absolute inset-0 block h-full w-full" />
+        <canvas ref={glCanvasRef} className="pointer-events-none absolute inset-0 block h-full w-full" />
         <canvas
-          ref={canvasRef}
+          ref={fgCanvasRef}
           onPointerDown={handlePointerDown}
           onPointerMove={handlePointerMove}
           onPointerUp={handlePointerUpOrCancel}
           onPointerCancel={handlePointerUpOrCancel}
           onContextMenu={(e) => e.preventDefault()}
-          className={`block h-full w-full touch-none ${
+          className={`absolute inset-0 block h-full w-full touch-none ${
             hoveredTarget
               ? "cursor-pointer"
               : interactionMode === "pan"
@@ -1778,7 +2082,6 @@ export default function SolarSystemExplorer() {
         {/* ==================== LEFT PANEL: CSV UPLOAD, CATALOG, FILTERS & HISTORY ==================== */}
         {leftOpen && (
           <aside className="absolute bottom-24 left-2 top-2 z-20 flex w-[min(90vw,320px)] flex-col overflow-hidden rounded border border-[#2c2c2c] bg-[#090909]/95 shadow-2xl backdrop-blur-md sm:bottom-16 sm:left-3 sm:top-3">
-            {/* Panel Header + Tabs */}
             <div className="flex items-center justify-between border-b border-[#222222] px-2.5 py-2">
               <div className="flex items-center gap-1">
                 <button
@@ -1818,14 +2121,14 @@ export default function SolarSystemExplorer() {
 
             {leftTab === "catalog" ? (
               <>
-                {/* CSV Upload / Sample / Batch Score Controls */}
                 <div className="space-y-2 border-b border-[#222222] bg-[#0c0c0c] p-2.5">
                   <div className="grid grid-cols-3 gap-1.5">
                     <button
                       type="button"
                       onClick={() => fileInputRef.current?.click()}
+                      disabled={Boolean(parseProgress)}
                       className={`inline-flex items-center justify-center gap-1 py-1.5 text-[11px] font-medium ${BTN_ACTION_CLS}`}
-                      title="Upload NASA / Custom Asteroid CSV"
+                      title="Upload NASA / Custom Asteroid CSV (supports 1.6M+ rows)"
                     >
                       <Upload className="h-3 w-3" />
                       Upload CSV
@@ -1842,15 +2145,20 @@ export default function SolarSystemExplorer() {
                     <button
                       type="button"
                       onClick={handleBatchPredict}
-                      disabled={batchLoading}
+                      disabled={batchLoading || Boolean(parseProgress)}
                       className="inline-flex items-center justify-center gap-1 rounded-[3px] bg-white py-1.5 text-[11px] font-semibold text-black transition hover:bg-neutral-200 disabled:opacity-40"
                       title="Score entire CSV dataset via ML model"
                     >
-                      {batchLoading ? "Running..." : isTruncatedView && !hasDatasetEdits ? "Score All" : `Predict (${dataset.length})`}
+                      {batchLoading
+                        ? "Scoring..."
+                        : datasetCount > 999999
+                        ? `Score (${(datasetCount / 1e6).toFixed(1)}M)`
+                        : datasetCount > 9999
+                        ? `Score (${(datasetCount / 1000).toFixed(0)}k)`
+                        : `Predict (${datasetCount})`}
                     </button>
                   </div>
 
-                  {/* Row Switcher + Auto-Predict */}
                   <div className="flex items-center justify-between gap-2 text-[11px]">
                     <label className="flex cursor-pointer items-center gap-1.5 text-neutral-300 hover:text-white">
                       <input
@@ -1864,20 +2172,26 @@ export default function SolarSystemExplorer() {
                     <div className="flex items-center gap-1">
                       <button
                         type="button"
-                        onClick={() => selectAsteroid(isCustom ? selectedIdx : selectedIdx - 1)}
-                        disabled={!isCustom && selectedIdx <= 0}
+                        onClick={() => {
+                          const prev = store.findNextActiveIndex(selectedIdx, -1);
+                          if (prev !== -1) selectAsteroid(prev);
+                        }}
+                        disabled={!hasPrevRow}
                         className={`${BTN_SECONDARY_CLS} p-1`}
                         title="Previous Asteroid (Left Arrow)"
                       >
                         <ChevronLeft className="h-3 w-3" />
                       </button>
-                      <span className="min-w-[62px] text-center font-mono tabular-nums text-[10px] text-neutral-300">
-                        {isCustom ? "Custom" : `${selectedIdx + 1}/${dataset.length}`}
+                      <span className="min-w-[68px] text-center font-mono tabular-nums text-[10px] text-neutral-300">
+                        {isCustom ? "Custom" : `${(selectedIdx + 1).toLocaleString()}/${store.count.toLocaleString()}`}
                       </span>
                       <button
                         type="button"
-                        onClick={() => selectAsteroid(isCustom ? selectedIdx : selectedIdx + 1)}
-                        disabled={!isCustom && selectedIdx >= dataset.length - 1}
+                        onClick={() => {
+                          const next = store.findNextActiveIndex(selectedIdx, 1);
+                          if (next !== -1) selectAsteroid(next);
+                        }}
+                        disabled={!hasNextRow}
                         className={`${BTN_SECONDARY_CLS} p-1`}
                         title="Next Asteroid (Right Arrow)"
                       >
@@ -1893,9 +2207,9 @@ export default function SolarSystemExplorer() {
                     <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-neutral-500" />
                     <input
                       type="text"
-                      value={searchQuery}
-                      onChange={(e) => setSearchQuery(e.target.value)}
-                      placeholder="Search name or class..."
+                      value={searchInput}
+                      onChange={(e) => setSearchInput(e.target.value)}
+                      placeholder="Search any of 1.6M+ rows..."
                       className="w-full rounded-[3px] border border-[#363636] bg-[#141414] py-1.5 pl-8 pr-2.5 text-xs text-neutral-100 placeholder:text-neutral-500 focus:border-white focus:outline-none"
                     />
                   </div>
@@ -1910,7 +2224,10 @@ export default function SolarSystemExplorer() {
                       <button
                         type="button"
                         key={tab.id}
-                        onClick={() => setPopFilter(tab.id)}
+                        onClick={() => {
+                          setPopFilter(tab.id);
+                          setCatalogLimit(200);
+                        }}
                         className={`rounded-[3px] py-1 text-[11px] font-medium transition ${
                           popFilter === tab.id
                             ? "bg-white text-black"
@@ -1979,7 +2296,7 @@ export default function SolarSystemExplorer() {
                           onChange={(e) => setShowDatasetOrbits(e.target.checked)}
                           className="accent-white"
                         />
-                        <span>All orbits</span>
+                        <span>Sample orbits</span>
                       </label>
                     </div>
                   </div>
@@ -2015,25 +2332,23 @@ export default function SolarSystemExplorer() {
                   </div>
                 </div>
 
-                {/* Scrollable Asteroid Rows with Delete */}
+                {/* Virtual-Slice Scrollable Catalog */}
                 <div className="flex-1 overflow-y-auto p-2">
                   <div className="mb-1 flex items-center justify-between px-1 text-[10px] uppercase tracking-wider text-neutral-500">
-                    <span>Loaded ({filteredPrepared.length})</span>
-                    {filteredPrepared.length > 200 && <span>Top 200</span>}
+                    <span>Matches ({catalogState.catalogMatchTotal.toLocaleString()})</span>
+                    <span>Showing {catalogState.previewItems.length.toLocaleString()}</span>
                   </div>
-                  {filteredPrepared.length === 0 ? (
+                  {catalogState.previewItems.length === 0 ? (
                     <p className="px-2 py-4 text-center text-xs text-neutral-500">
                       No asteroids match the filter.
                     </p>
                   ) : (
                     <div className="space-y-1">
-                      {filteredPrepared.slice(0, 200).map((item) => {
-                        const predObj = !item.isDraft ? predictionsByIdx[item.row._rowIdx] : activeResult;
-                        const risk = getAsteroidRiskState(item.row, predObj, threshold);
-                        const isSel = item.isSelected && !inspectedPlanet;
+                      {catalogState.previewItems.map((item) => {
+                        const isSel = !isCustom && item.idx === selectedIdx && !inspectedPlanet;
                         return (
                           <div
-                            key={item.key}
+                            key={item.idx}
                             className={`group flex items-center gap-1 rounded-[3px] border pr-1 text-xs transition ${
                               isSel
                                 ? "border-white/70 bg-[#1a1a1a] text-white"
@@ -2043,11 +2358,8 @@ export default function SolarSystemExplorer() {
                             <button
                               type="button"
                               onClick={() => {
-                                setInspectedPlanet(null);
-                                if (!item.isDraft) {
-                                  selectAsteroidById(item.row._rowIdx);
-                                }
-                                setFocusTarget({ type: "asteroid", key: item.key });
+                                selectAsteroid(item.idx);
+                                setFocusTarget({ type: "asteroid", rowIdx: item.idx });
                                 camRef.current.panX = 0;
                                 camRef.current.panY = 0;
                                 if (typeof window !== "undefined" && window.innerWidth < 1024) {
@@ -2061,54 +2373,66 @@ export default function SolarSystemExplorer() {
                                 <div className="flex items-center gap-1.5 truncate font-medium">
                                   <span
                                     className="h-2 w-2 shrink-0 rounded-full"
-                                    style={{ backgroundColor: risk.color }}
+                                    style={{ backgroundColor: item.color }}
                                   />
-                                  <span className="truncate">{item.row.name}</span>
-                                  {item.row._isCustom && (
+                                  <span className="truncate">{item.name}</span>
+                                  {item.isCustom && (
                                     <span className="rounded-[2px] border border-[#444] bg-[#1a1a1a] px-1 py-px font-mono text-[8px] uppercase text-neutral-300">
                                       Custom
                                     </span>
                                   )}
                                 </div>
                                 <div className="mt-0.5 font-mono text-[10px] text-neutral-500">
-                                  {item.el.class} · a {item.el.a.toFixed(2)} · q {item.el.q.toFixed(2)}
+                                  {item.orbitClass} · a {item.a.toFixed(2)} · q {item.q.toFixed(2)}
                                 </div>
                               </div>
-                              {risk.isScored && (
+                              {item.isScored && (
                                 <span className="shrink-0 font-mono text-[10px] text-neutral-300">
-                                  {(risk.score * 100).toFixed(0)}%
+                                  {(item.score * 100).toFixed(0)}%
                                 </span>
                               )}
                             </button>
-                            {!item.isDraft && (
-                              <button
-                                type="button"
-                                onClick={(e) => deleteAsteroid(item.row._rowIdx, e)}
-                                className="rounded-[2px] p-1 text-neutral-500 opacity-70 transition hover:bg-red-950/40 hover:text-red-400 group-hover:opacity-100"
-                                title="Remove from loaded dataset (does not modify CSV file)"
-                              >
-                                <Trash2 className="h-3 w-3" />
-                              </button>
-                            )}
+                            <button
+                              type="button"
+                              onClick={(e) => deleteAsteroid(item.idx, e)}
+                              className="rounded-[2px] p-1 text-neutral-500 opacity-70 transition hover:bg-red-950/40 hover:text-red-400 group-hover:opacity-100"
+                              title="Remove from loaded dataset (does not modify CSV file)"
+                            >
+                              <Trash2 className="h-3 w-3" />
+                            </button>
                           </div>
                         );
                       })}
+
+                      {catalogState.catalogMatchTotal > catalogState.previewItems.length && (
+                        <button
+                          type="button"
+                          onClick={() => setCatalogLimit((l) => l + 200)}
+                          className={`${BTN_SECONDARY_CLS} mt-1 w-full py-1.5 font-mono text-[10px]`}
+                        >
+                          Show +200 more ({(catalogState.catalogMatchTotal - catalogState.previewItems.length).toLocaleString()} left)
+                        </button>
+                      )}
                     </div>
                   )}
                 </div>
 
-                <div className="flex items-center justify-between border-t border-[#222222] bg-[#070707] px-3 py-1.5 font-mono text-[10px] text-neutral-400">
+                <div className="flex items-center justify-between border-t border-[#222222] bg-[#070707] px-2.5 py-1.5 font-mono text-[10px] text-neutral-400">
                   <span className="flex items-center gap-1">
                     <span className="h-1.5 w-1.5 rounded-full bg-red-500" />
                     PHA
+                  </span>
+                  <span className="flex items-center gap-1">
+                    <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
+                    Safe
                   </span>
                   <span className="flex items-center gap-1">
                     <span className="h-1.5 w-1.5 rounded-full bg-amber-500" />
                     NEO
                   </span>
                   <span className="flex items-center gap-1">
-                    <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
-                    Safe/MBA
+                    <span className="h-1.5 w-1.5 rounded-full bg-[#94a3b8]" />
+                    Unscored
                   </span>
                 </div>
               </>
@@ -2374,7 +2698,7 @@ export default function SolarSystemExplorer() {
                       />
                     </div>
 
-                    {/* Predict / Add to Dataset Actions */}
+                    {/* Predict / Add Actions */}
                     <div className="flex flex-wrap gap-1.5 pt-0.5">
                       {isCustom && (
                         <button
@@ -2396,7 +2720,7 @@ export default function SolarSystemExplorer() {
                     </div>
                   </div>
 
-                  {/* Optional JSON Payload Preview */}
+                  {/* JSON Payload Preview */}
                   {showJson && (
                     <pre className="max-h-40 overflow-auto rounded-[3px] border border-[#2c2c2c] bg-[#050505] p-2.5 font-mono text-[10px] text-neutral-300">
                       {JSON.stringify(
@@ -2416,7 +2740,7 @@ export default function SolarSystemExplorer() {
                     </pre>
                   )}
 
-                  {/* Accordion 1: Manual Orbital Inputs (7 editable features) */}
+                  {/* Accordion 1: Manual Orbital Inputs */}
                   <div className="rounded-[3px] border border-[#242424] bg-[#0e0e0e]">
                     <button
                       type="button"
@@ -2496,7 +2820,7 @@ export default function SolarSystemExplorer() {
                     )}
                   </div>
 
-                  {/* Accordion 3: Live Simulation Ephemeris + Focus Buttons */}
+                  {/* Accordion 3: Live Simulation Ephemeris */}
                   <div className="rounded-[3px] border border-[#242424] bg-[#0e0e0e]">
                     <button
                       type="button"
@@ -2533,8 +2857,9 @@ export default function SolarSystemExplorer() {
                             type="button"
                             disabled={!activeElements.hasValidOrbit}
                             onClick={() => {
-                              const key = isCustom ? "custom_draft" : `row_${formState?._rowIdx}`;
-                              setFocusTarget({ type: "asteroid", key });
+                              setFocusTarget(
+                                isCustom ? { type: "draft" } : { type: "asteroid", rowIdx: selectedIdx }
+                              );
                               camRef.current.panX = 0;
                               camRef.current.panY = 0;
                               const nextZoom = Math.min(24, Math.max(camRef.current.zoom, 1.8));

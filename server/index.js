@@ -43,7 +43,7 @@ const csvStorage = multer.diskStorage({
 
 const upload = multer({
   storage: csvStorage,
-  limits: { fileSize: 1024 * 1024 * 1024 }, // 1 GB CSV limit
+  limits: { fileSize: 2 * 1024 * 1024 * 1024 }, // 2 GB CSV limit (supports 1.6M+ NASA dataset)
 });
 
 let mongoConnected = false;
@@ -253,7 +253,50 @@ app.post("/api/predict", async (req, res) => {
   }
 });
 
-// Bulk CSV upload prediction (streams large CSVs up to 1 GB from disk)
+// Binary columnar batch scoring (high-throughput chunked inference for 1.6M+ rows)
+app.post(
+  "/api/predict-batch",
+  express.raw({ type: "application/octet-stream", limit: "25mb" }),
+  async (req, res) => {
+    try {
+      if (!Buffer.isBuffer(req.body) || req.body.length < 8) {
+        return res.status(400).json({ error: "Empty or invalid binary batch payload." });
+      }
+      const threshold = Number(req.query.threshold ?? 0.5);
+      const { data } = await withMlRetry(() =>
+        axios.post(
+          `${ML_SERVICE_URL}/predict-batch?threshold=${encodeURIComponent(Number.isFinite(threshold) ? threshold : 0.5)}`,
+          req.body,
+          {
+            headers: { "Content-Type": "application/octet-stream" },
+            maxContentLength: Infinity,
+            maxBodyLength: Infinity,
+            timeout: 120000,
+            responseType: "arraybuffer",
+          }
+        )
+      );
+      res.setHeader("Content-Type", "application/octet-stream");
+      return res.send(Buffer.from(data));
+    } catch (err) {
+      const status = err.response?.status || 502;
+      let detail = err.message || "Batch prediction failed";
+      if (Buffer.isBuffer(err.response?.data)) {
+        try {
+          const parsed = JSON.parse(err.response.data.toString("utf8"));
+          if (parsed?.detail) detail = parsed.detail;
+        } catch {
+          // ignore parse issues
+        }
+      } else if (typeof err.response?.data?.detail === "string") {
+        detail = err.response.data.detail;
+      }
+      return res.status(status).json({ error: detail });
+    }
+  }
+);
+
+// Bulk CSV upload prediction (streams large CSVs up to 2 GB / 1.6M+ rows)
 app.post("/api/predict-csv", upload.single("file"), async (req, res) => {
   const uploadedPath = req.file?.path;
   try {
@@ -261,7 +304,8 @@ app.post("/api/predict-csv", upload.single("file"), async (req, res) => {
       return res.status(400).json({ error: "No CSV file uploaded under field 'file'." });
     }
 
-    const { data } = await withMlRetry(() => {
+    const wantBinary = String(req.body.response_mode || "").toLowerCase() === "binary";
+    const response = await withMlRetry(() => {
       const form = new FormData();
       form.append("file", fs.createReadStream(uploadedPath), {
         filename: req.file.originalname || "asteroids.csv",
@@ -272,18 +316,50 @@ app.post("/api/predict-csv", upload.single("file"), async (req, res) => {
       if (req.body.max_results !== undefined) {
         form.append("max_results", String(req.body.max_results));
       }
+      if (wantBinary) {
+        form.append("response_mode", "binary");
+      }
       return axios.post(`${ML_SERVICE_URL}/predict-csv`, form, {
         headers: form.getHeaders(),
         maxContentLength: Infinity,
         maxBodyLength: Infinity,
         timeout: 1800000,
+        responseType: wantBinary ? "stream" : "json",
       });
     });
 
-    return res.json(data);
+    if (wantBinary) {
+      res.setHeader("Content-Type", "application/octet-stream");
+      await new Promise((resolve, reject) => {
+        response.data.on("error", reject);
+        res.on("finish", resolve);
+        res.on("close", resolve);
+        response.data.pipe(res);
+      });
+      return undefined;
+    }
+
+    return res.json(response.data);
   } catch (err) {
     const status = err.response?.status || 502;
-    const detail = err.response?.data?.detail || err.message || "CSV prediction failed";
+    let detail = err.message || "CSV prediction failed";
+    if (err.response?.data) {
+      if (typeof err.response.data.detail === "string") {
+        detail = err.response.data.detail;
+      } else if (typeof err.response.data.on === "function") {
+        try {
+          const chunks = [];
+          for await (const chunk of err.response.data) {
+            chunks.push(chunk);
+            if (chunks.reduce((acc, c) => acc + c.length, 0) > 8192) break;
+          }
+          const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+          if (parsed?.detail) detail = parsed.detail;
+        } catch {
+          // keep default message
+        }
+      }
+    }
     return res.status(status).json({ error: detail });
   } finally {
     if (uploadedPath) {
@@ -322,7 +398,7 @@ app.delete("/api/predictions", async (_req, res) => {
 
 app.use((err, _req, res, next) => {
   if (err && err.code === "LIMIT_FILE_SIZE") {
-    return res.status(413).json({ error: "Uploaded CSV exceeds the 1 GB limit." });
+    return res.status(413).json({ error: "Uploaded CSV exceeds the 2 GB limit." });
   }
   return next(err);
 });
