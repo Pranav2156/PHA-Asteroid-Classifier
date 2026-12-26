@@ -1,6 +1,6 @@
 # PHA Asteroid Classifier
 
-Full-stack Potentially Hazardous Asteroid (`pha`) classification workbench built with **React + Vite + Tailwind CSS**, **Node.js + Express**, and **Python + FastAPI + scikit-learn**.
+Interactive 3D Solar System Explorer & Potentially Hazardous Asteroid (`pha`) classification workbench built with **React + Vite + Tailwind CSS + WebGL**, **Node.js + Express**, and **Python + FastAPI + scikit-learn**.
 
 > **Live App:** `https://pha-asteroid-classifier-client.onrender.com/` *(replace with your Render Static Site URL)*  
 > **Express API:** `https://pha-asteroid-classifier-server.onrender.com`  
@@ -11,44 +11,51 @@ Full-stack Potentially Hazardous Asteroid (`pha`) classification workbench built
 
 ## Features
 
-- **Single & Custom Asteroid Prediction:**
-  - Score an asteroid using 12 orbital parameters (`neo`, `H`, `e`, `a`, `q`, `i`, `om`, `w`, `ma`, `ad`, `n`, `per`).
-  - Click **New Asteroid** (or edit an existing CSV row's parameters) to create a custom asteroid and add it to the in-memory **Loaded Asteroids** table without altering any original CSV file.
-  - Inspect the raw request JSON (`JSON` toggle) and step through rows with `←` / `→` arrow keys or **Auto-predict**.
-- **NASA Asteroid Dataset & Batch CSV Scoring:**
-  - Includes a built-in `sample_asteroids.csv` (12 MBA, NEO, and PHA examples) and supports CSV uploads up to **250 MB**.
-  - Designed for the NASA JPL Small-Body Database CSV format—ignores extra columns (`id`, `spkid`, `full_name`, `diameter`, `albedo`, `moid`, `sigma_*`, `rms`, etc.) and handles missing values (`SimpleImputer`) and missing/`NaN` `class` codes automatically.
-  - Previews up to 25,000 rows in the browser table while allowing full-file batch prediction on the backend.
-- **Loaded Asteroids Table:**
-  - Search by asteroid name or orbital class, filter by `All` / `NEO Only` / `Predicted PHA`, view predicted probabilities and `PHA` / `Safe` badges, and remove rows from loaded memory without modifying the source CSV.
-- **Live Decision Threshold (`0.010` – `0.999`):**
-  - Tune the classification cutoff (`probability >= threshold`) in real time to balance false positives vs. missed PHAs—updating the verdict, probability bar marker, and table badges instantly without re-running the model.
-- **2D Ecliptic Orbit Projection:**
-  - Zoomable vector plot showing Earth (`1.0 AU`), Mars (`1.52 AU`), the Main Asteroid Belt (`2.2–3.2 AU`), and the selected asteroid's oriented orbit ellipse (`q`, `ad`, `i`, `om`, `w`) with an Earth-crossing indicator.
-- **Clickable Prediction History:**
-  - Persists recent single predictions to MongoDB when `MONGO_URI` is set, or automatically to a local JSON store (`server/data/predictions.json`) with zero database setup.
-  - Clicking any card in **Recent Predictions** autofills the asteroid's parameters, verdict, and orbit plot back into the workspace.
+- **Interactive 3D Solar System Explorer (Main Interface):**
+  - Real-time Keplerian simulation with the Sun, all 8 planets (including Saturn's rings), background Main Asteroid Belt / Jupiter Trojan / Kuiper populations, and loaded dataset asteroids.
+  - Supports 3D camera rotation, zooming, panning (`Shift+drag`, right-drag, pan toggle, wheel zoom, and mobile 1-finger orbit / 2-finger pinch-pan), simulation playback controls (`1d/s`–`365d/s`, `Fwd`/`Rev`, `t=0`), `Balanced` vs `True AU` radial scale, `3D` / `Top` camera presets, object tracking, and direct click-to-select on bodies.
+- **Scale to 1.6M+ Asteroids & Large NASA CSV Streaming (Up to 2 GB):**
+  - Streams CSV uploads via `ReadableStream` into compact columnar TypedArrays (`Float64Array`/`Float32Array`/`Uint8Array` + packed UTF-8 names) and renders filtered asteroids smoothly on the GPU using a custom zero-dependency WebGL 1.0 Keplerian vertex shader (with Canvas 2D fallback).
+  - Supports incremental catalog paging (`Show +200 more`), full-dataset search, orbital population filters (`All`, `PHA`, `NEO`, `Safe`), `←` / `→` row stepping, **Auto-predict**, and in-memory row deletion without modifying source CSV files.
+- **7 Editable Inputs & JPL SBDB Auto-Derived Orbit Fields:**
+  - Only `H`, `a`, `e`, `i`, `om`, `w`, and `ma` are required in CSVs or editable in the inspector; `q`, `ad`, `per`, `n`, `neo`, and JPL SBDB orbit `class` (`IEO`, `ATE`, `APO`, `AMO`, `MCA`, `IMB`, `MBA`, `OMB`, `TJN`, `CEN`, `TNO`, `AST`) are auto-computed on both frontend and backend (with non-blocking notices if CSV values differ noticeably).
+  - Editing any CSV row detaches it into a **Custom Asteroid** draft cleanly; **New Asteroid** lets you enter custom parameters and watch the 3D orbit update live.
+- **Model-Only Classification & Gzip Binary Batch Scoring:**
+  - Asteroid hazard states come strictly from `model.pkl` predictions rather than CSV flags: unscored objects appear by orbital geometry (`Green` non-NEO, `Amber` NEO, `Orange` Earth-crossing orbit notice) and update to `Red` (`PHA`) or `Green` (`Safe`) once scored.
+  - Batch scoring (`Score`) packs 7 inputs into gzipped `50,000`-row binary `PHA2` batches (`~1 MB` per batch) with concurrent pipelining and direct FastAPI routing (falling back automatically to Express `/api/predict-batch`), updating Solar System colors live per batch.
+- **Live Decision Threshold (`0.010` – `0.999`), Inspector & Server Logs:**
+  - Tune the threshold cutoff in real time across the verdict bar, catalog, and Solar System visualization without re-running inference; toggle raw `JSON` payload inspection, monitor Express/Store/Model status, reload `model.pkl`, and click **Logs** (MongoDB or local `server/data/predictions.json`) to restore any prediction onto the canvas.
 
 ---
 
 ## Project Structure
 
 ```text
-PHA-Asteroid-Classifier/
-├── client/                  # React + Vite + Tailwind CSS frontend (port 5173)
+pha-asteroid-classifier/
+├── client/                              # React + Vite + Tailwind + WebGL frontend (port 5173)
 │   ├── .env.example
 │   ├── vite.config.js
-│   └── src/components/PHAAsteroidClassifier.jsx
-├── server/                  # Express + Multer (+ optional MongoDB) gateway (port 5000)
+│   └── src/
+│       ├── App.jsx
+│       ├── components/
+│       │   └── SolarSystemExplorer.jsx  # Main 3D Solar System Explorer & classifier UI
+│       └── utils/
+│           ├── asteroidStore.js         # Columnar TypedArray store, CSV stream parser & PHA2 batch packer
+│           ├── csvAsteroids.js          # Sample CSV & form metadata helpers
+│           ├── orbital.js               # Pure orbital derivations & JPL SBDB orbit classification
+│           ├── solarSystemData.js       # Planet elements, belt populations, Kepler & 3D projection math
+│           └── webglAsteroids.js        # Zero-dependency WebGL 1.0 Keplerian point-cloud renderer
+├── server/                              # Express API gateway (+ optional MongoDB) (port 5000)
 │   ├── .env.example
-│   ├── index.js
+│   ├── index.js                         # /api/predict, /api/predict-batch, /api/predict-csv, health & logs
 │   └── models/Prediction.js
-├── ml_service/              # FastAPI + scikit-learn inference service (port 8000)
-│   ├── main.py
+├── ml_service/                          # FastAPI + scikit-learn inference service (port 8000)
+│   ├── main.py                          # /predict, /predict-batch (PHA2/PHAB), chunked /predict-csv
+│   ├── orbital.py                       # Vectorized orbital field derivation & warnings
 │   ├── requirements.txt
 │   └── models/
-│       └── model.pkl        # Trained scikit-learn Pipeline
-└── sample_asteroids.csv     # Built-in test CSV (MBA, NEO, PHA examples)
+│       └── model.pkl                    # Trained scikit-learn Pipeline / estimator
+└── sample_asteroids.csv                 # Built-in sample CSV (MBA, NEO, and PHA objects)
 ```
 
 ---
