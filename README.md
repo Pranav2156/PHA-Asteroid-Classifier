@@ -12,7 +12,7 @@ Interactive 3D Solar System Explorer & Potentially Hazardous Asteroid (`pha`) cl
 ## Features
 
 - **Interactive 3D Solar System Explorer (Main Interface):**
-  - Real-time Keplerian simulation with the Sun, all 8 planets (including Saturn's rings), background Main Asteroid Belt / Jupiter Trojan / Kuiper populations, and loaded dataset asteroids.
+  - Real-time Keplerian simulation with the Sun, all 8 planets (including Saturn's rings), and loaded dataset asteroids.
   - Supports 3D camera rotation, zooming, panning (`Shift+drag`, right-drag, pan toggle, wheel zoom, and mobile 1-finger orbit / 2-finger pinch-pan), simulation playback controls (`1d/s`–`365d/s`, `Fwd`/`Rev`, `t=0`), `Balanced` vs `True AU` radial scale, `3D` / `Top` camera presets, object tracking, and direct click-to-select on bodies.
 - **Scale to 1.6M+ Asteroids & Large NASA CSV Streaming (Up to 2 GB):**
   - Streams CSV uploads via `ReadableStream` into compact columnar TypedArrays (`Float64Array`/`Float32Array`/`Uint8Array` + packed UTF-8 names) and renders filtered asteroids smoothly on the GPU using a custom zero-dependency WebGL 1.0 Keplerian vertex shader (with Canvas 2D fallback).
@@ -43,7 +43,7 @@ pha-asteroid-classifier/
 │           ├── asteroidStore.js         # Columnar TypedArray store, CSV stream parser & PHA2 batch packer
 │           ├── csvAsteroids.js          # Sample CSV & form metadata helpers
 │           ├── orbital.js               # Pure orbital derivations & JPL SBDB orbit classification
-│           ├── solarSystemData.js       # Planet elements, belt populations, Kepler & 3D projection math
+│           ├── solarSystemData.js       # Planet elements, starfield, Kepler & 3D projection math
 │           └── webglAsteroids.js        # Zero-dependency WebGL 1.0 Keplerian point-cloud renderer
 ├── server/                              # Express API gateway (+ optional MongoDB) (port 5000)
 │   ├── .env.example

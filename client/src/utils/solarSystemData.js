@@ -148,59 +148,6 @@ function createSeededRandom(seed) {
   };
 }
 
-export function createAsteroidBeltPopulations() {
-  const rand = createSeededRandom(20261223);
-  const mainBelt = [];
-  const trojans = [];
-  const outerKuiper = [];
-
-  // Simplified Main Asteroid Belt (2.08 - 3.28 AU) with Kirkwood-like density feel
-  for (let idx = 0; idx < 320; idx++) {
-    const a = 2.08 + rand() * 1.2;
-    const e = 0.02 + rand() * 0.16;
-    const i = (rand() - 0.5) * 22;
-    const om = rand() * 360;
-    const w = rand() * 360;
-    const ma0 = rand() * 360;
-    const per = 365.25636 * Math.pow(a, 1.5);
-    mainBelt.push({ a, e, i, om, w, ma0, per, alpha: 0.22 + rand() * 0.35, size: rand() > 0.85 ? 1.5 : 1.0 });
-  }
-
-  // Jupiter Trojan Swarms at L4 (+60 deg) and L5 (-60 deg) near 5.204 AU
-  const jup = PLANETS[4];
-  for (let idx = 0; idx < 84; idx++) {
-    const campOffset = idx % 2 === 0 ? 60 : -60;
-    const ma0 = (jup.ma0 + campOffset + (rand() - 0.5) * 34 + 360) % 360;
-    const a = 5.08 + rand() * 0.26;
-    const e = 0.02 + rand() * 0.09;
-    const i = (rand() - 0.5) * 24;
-    trojans.push({
-      a,
-      e,
-      i,
-      om: jup.om + (rand() - 0.5) * 25,
-      w: jup.w + (rand() - 0.5) * 30,
-      ma0,
-      per: jup.per,
-      alpha: 0.22 + rand() * 0.26,
-    });
-  }
-
-  // Outer Kuiper / TNO belt beyond Neptune (31 - 44 AU)
-  for (let idx = 0; idx < 96; idx++) {
-    const a = 31.0 + rand() * 13.0;
-    const e = rand() * 0.12;
-    const i = (rand() - 0.5) * 18;
-    const om = rand() * 360;
-    const w = rand() * 360;
-    const ma0 = rand() * 360;
-    const per = 365.25636 * Math.pow(a, 1.5);
-    outerKuiper.push({ a, e, i, om, w, ma0, per, alpha: 0.14 + rand() * 0.2 });
-  }
-
-  return { mainBelt, trojans, outerKuiper };
-}
-
 export function createStarfield(count = 220) {
   const rand = createSeededRandom(99417);
   const stars = [];

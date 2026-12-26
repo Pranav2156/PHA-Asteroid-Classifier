@@ -32,7 +32,6 @@ import {
 import { EDITABLE_ORBITAL_KEYS } from "../utils/orbital";
 import {
   PLANETS,
-  createAsteroidBeltPopulations,
   createStarfield,
   keplerianToHeliocentricAU,
   sampleOrbitPath3D,
@@ -340,7 +339,6 @@ export default function SolarSystemExplorer() {
   const [scaleMode, setScaleMode] = useState("balanced");
   const [showPlanetOrbits, setShowPlanetOrbits] = useState(true);
   const [showLabels, setShowLabels] = useState(true);
-  const [showBeltCloud, setShowBeltCloud] = useState(true);
   const [showDatasetOrbits, setShowDatasetOrbits] = useState(false);
 
   // Right inspector accordions & focus
@@ -598,11 +596,11 @@ export default function SolarSystemExplorer() {
 
   const updateFeatureField = useCallback(
     (key, value) => {
-      if (!EDITABLE_SET.has(key)) return;
+      if (!EDITABLE_SET.has(key) || !formState) return;
       setInspectedPlanet(null);
 
       if (isCustom) {
-        setFormState((prev) => withDerivedFields({ ...prev, [key]: value }));
+        setFormState((prev) => (prev ? withDerivedFields({ ...prev, [key]: value }) : prev));
         return;
       }
 
@@ -625,14 +623,16 @@ export default function SolarSystemExplorer() {
       setIsCustom(true);
       setActiveResult(null);
       setFormState((prev) =>
-        withDerivedFields({
-          ...prev,
-          _rowIdx: null,
-          _isCustom: true,
-          pha: null,
-          name: "Custom Asteroid",
-          [key]: value,
-        })
+        prev
+          ? withDerivedFields({
+              ...prev,
+              _rowIdx: null,
+              _isCustom: true,
+              pha: null,
+              name: "Custom Asteroid",
+              [key]: value,
+            })
+          : prev
       );
     },
     [isCustom, formState]
@@ -640,14 +640,14 @@ export default function SolarSystemExplorer() {
 
   const updateCustomName = useCallback(
     (newName) => {
-      setFormState((prev) => ({ ...prev, name: newName }));
-      if (!isCustom && formState._isCustom && formState._rowIdx !== null && formState._rowIdx !== undefined) {
+      setFormState((prev) => (prev ? { ...prev, name: newName } : prev));
+      if (!isCustom && formState?._isCustom && formState._rowIdx !== null && formState._rowIdx !== undefined) {
         storeRef.current.updateNameOnly(formState._rowIdx, newName);
         setHasDatasetEdits(true);
         setStoreSeq((s) => s + 1);
       }
     },
-    [isCustom, formState._isCustom, formState._rowIdx]
+    [isCustom, formState]
   );
 
   const selectAsteroid = useCallback(
@@ -711,6 +711,7 @@ export default function SolarSystemExplorer() {
   );
 
   const handlePredictCurrent = useCallback(() => {
+    if (!formState && !isCustom) return;
     if (isCustom) {
       const addedRow = commitCustomToDataset(formState);
       runSinglePredict(addedRow, addedRow._rowIdx);
@@ -1035,7 +1036,6 @@ export default function SolarSystemExplorer() {
   };
 
   // -------------------- SOLAR SYSTEM ASSETS --------------------
-  const populations = useMemo(() => createAsteroidBeltPopulations(), []);
   const starfield = useMemo(() => createStarfield(260), []);
   const planetOrbitCurves = useMemo(
     () => PLANETS.map((pl) => ({ id: pl.id, orbitColor: pl.orbitColor, points: sampleOrbitPath3D(pl, 112) })),
@@ -1062,10 +1062,13 @@ export default function SolarSystemExplorer() {
         e.preventDefault();
         setIsPlaying((p) => !p);
       } else if (e.key === "ArrowRight") {
-        const next = storeRef.current.findNextActiveIndex(selectedIdx, 1);
+        const next =
+          selectedIdx >= 0
+            ? storeRef.current.findNextActiveIndex(selectedIdx, 1)
+            : storeRef.current.findFirstActiveIndex();
         if (next !== -1) selectAsteroid(next);
       } else if (e.key === "ArrowLeft") {
-        const prev = storeRef.current.findNextActiveIndex(selectedIdx, -1);
+        const prev = selectedIdx >= 0 ? storeRef.current.findNextActiveIndex(selectedIdx, -1) : -1;
         if (prev !== -1) selectAsteroid(prev);
       }
     };
@@ -1111,7 +1114,6 @@ export default function SolarSystemExplorer() {
     scaleMode,
     showPlanetOrbits,
     showLabels,
-    showBeltCloud,
     showDatasetOrbits,
     focusTarget,
     inspectedPlanet,
@@ -1208,31 +1210,6 @@ export default function SolarSystemExplorer() {
           }
           bgCtx.closePath();
           bgCtx.stroke();
-        }
-
-        if (s.showBeltCloud) {
-          for (const pt of populations.mainBelt) {
-            const p3d = keplerianToHeliocentricAU(pt, simDays);
-            if (!p3d) continue;
-            const proj = projectWorldPoint(mapRadialVec(p3d, s.scaleMode), cam, vp);
-            const sz = Math.min(1.15, pt.size);
-            bgCtx.fillStyle = `rgba(210, 214, 220, ${pt.alpha})`;
-            bgCtx.fillRect(proj.sx - sz * 0.5, proj.sy - sz * 0.5, sz, sz);
-          }
-          for (const pt of populations.trojans) {
-            const p3d = keplerianToHeliocentricAU(pt, simDays);
-            if (!p3d) continue;
-            const proj = projectWorldPoint(mapRadialVec(p3d, s.scaleMode), cam, vp);
-            bgCtx.fillStyle = `rgba(253, 186, 116, ${pt.alpha})`;
-            bgCtx.fillRect(proj.sx - 0.55, proj.sy - 0.55, 1.1, 1.1);
-          }
-          for (const pt of populations.outerKuiper) {
-            const p3d = keplerianToHeliocentricAU(pt, simDays);
-            if (!p3d) continue;
-            const proj = projectWorldPoint(mapRadialVec(p3d, s.scaleMode), cam, vp);
-            bgCtx.fillStyle = `rgba(147, 197, 253, ${pt.alpha})`;
-            bgCtx.fillRect(proj.sx - 0.55, proj.sy - 0.55, 1.1, 1.1);
-          }
         }
 
         if (s.showPlanetOrbits) {
@@ -1471,7 +1448,7 @@ export default function SolarSystemExplorer() {
 
     rafId = window.requestAnimationFrame(draw);
     return () => window.cancelAnimationFrame(rafId);
-  }, [populations, starfield, planetOrbitCurves]);
+  }, [starfield, planetOrbitCurves]);
 
   // -------------------- WHEEL & POINTER INTERACTIONS --------------------
   useEffect(() => {
@@ -1678,6 +1655,15 @@ export default function SolarSystemExplorer() {
             summary: { type: "G-Type Main-Sequence Star", diameterKm: "1,392,700 km", temp: "5,500°C photosphere" },
           });
         }
+      } else {
+        // Clicking empty black space deselects any active asteroid or planet
+        setInspectedPlanet(null);
+        setFocusTarget(null);
+        setIsCustom(false);
+        setSelectedIdx(-1);
+        setFormState(null);
+        setActiveResult(null);
+        setHoveredTarget(null);
       }
     }
   };
@@ -1718,7 +1704,10 @@ export default function SolarSystemExplorer() {
 
   const store = storeRef.current;
   const hasPrevRow = !isCustom && selectedIdx >= 0 && store.findNextActiveIndex(selectedIdx, -1) !== -1;
-  const hasNextRow = !isCustom && selectedIdx >= 0 && store.findNextActiveIndex(selectedIdx, 1) !== -1;
+  const hasNextRow =
+    !isCustom &&
+    ((selectedIdx === -1 && store.activeCount > 0) ||
+      (selectedIdx >= 0 && store.findNextActiveIndex(selectedIdx, 1) !== -1));
 
   const stackStatuses = [
     {
@@ -2234,12 +2223,19 @@ export default function SolarSystemExplorer() {
                         <ChevronLeft className="h-3 w-3" />
                       </button>
                       <span className="min-w-[68px] text-center font-mono tabular-nums text-[10px] text-neutral-300">
-                        {isCustom ? "Custom" : `${(selectedIdx + 1).toLocaleString()}/${store.count.toLocaleString()}`}
+                        {isCustom
+                          ? "Custom"
+                          : selectedIdx >= 0
+                          ? `${(selectedIdx + 1).toLocaleString()}/${store.count.toLocaleString()}`
+                          : `—/${store.count.toLocaleString()}`}
                       </span>
                       <button
                         type="button"
                         onClick={() => {
-                          const next = store.findNextActiveIndex(selectedIdx, 1);
+                          const next =
+                            selectedIdx >= 0
+                              ? store.findNextActiveIndex(selectedIdx, 1)
+                              : store.findFirstActiveIndex();
                           if (next !== -1) selectAsteroid(next);
                         }}
                         disabled={!hasNextRow}
@@ -2330,15 +2326,6 @@ export default function SolarSystemExplorer() {
                           className="accent-white"
                         />
                         <span>Labels</span>
-                      </label>
-                      <label className="flex cursor-pointer items-center gap-1.5 text-neutral-300">
-                        <input
-                          type="checkbox"
-                          checked={showBeltCloud}
-                          onChange={(e) => setShowBeltCloud(e.target.checked)}
-                          className="accent-white"
-                        />
-                        <span>Belt cloud</span>
                       </label>
                       <label className="flex cursor-pointer items-center gap-1.5 text-neutral-300">
                         <input
@@ -2537,7 +2524,7 @@ export default function SolarSystemExplorer() {
                 {inspectedPlanet ? "Planetary Body" : "Asteroid Inspector"}
               </span>
               <div className="flex items-center gap-1.5">
-                {!inspectedPlanet && (
+                {!inspectedPlanet && formState && (
                   <button
                     type="button"
                     onClick={() => setShowJson((v) => !v)}
@@ -2640,6 +2627,21 @@ export default function SolarSystemExplorer() {
                     </button>
                   </div>
                 </>
+              ) : !formState ? (
+                <div className="rounded-[3px] border border-[#2a2a2a] bg-[#121212] p-4 text-center space-y-2.5">
+                  <p className="text-xs font-medium text-neutral-200">No Object Selected</p>
+                  <p className="text-[11px] leading-relaxed text-neutral-400">
+                    Click an asteroid or planet on the Solar System, choose one from Catalog, or create a custom asteroid.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={startNewAsteroid}
+                    className={`inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium ${BTN_ACTION_CLS}`}
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                    New Asteroid
+                  </button>
+                </div>
               ) : (
                 <>
                   {/* Asteroid Identity + Verdict Card */}
