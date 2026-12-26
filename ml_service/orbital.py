@@ -198,3 +198,74 @@ def apply_derived_fields_df(
     work["class"] = class_calc
 
     return work, format_derived_warning_counts(local_counts)
+
+
+def build_feature_df_from_7_arrays(
+    H: np.ndarray,
+    a: np.ndarray,
+    e: np.ndarray,
+    i: np.ndarray,
+    om: np.ndarray,
+    w: np.ndarray,
+    ma: np.ndarray,
+) -> pd.DataFrame:
+    """Derive neo, q, ad, per, n, class cleanly in vectorized NumPy from 7 input arrays."""
+    valid = np.isfinite(a) & np.isfinite(e) & (a > 0.0) & (e >= 0.0) & (e < 1.0)
+    n_rows = len(a)
+
+    q = np.full(n_rows, np.nan, dtype=np.float64)
+    ad = np.full(n_rows, np.nan, dtype=np.float64)
+    per = np.full(n_rows, np.nan, dtype=np.float64)
+    n_val = np.full(n_rows, np.nan, dtype=np.float64)
+    neo = np.full(n_rows, np.nan, dtype=np.float64)
+
+    a_v = a[valid]
+    e_v = e[valid]
+    q_v = a_v * (1.0 - e_v)
+    ad_v = a_v * (1.0 + e_v)
+    per_v = SIDEREAL_YEAR_DAYS * np.power(a_v, 1.5)
+    n_v = 360.0 / per_v
+
+    q[valid] = q_v
+    ad[valid] = ad_v
+    per[valid] = per_v
+    n_val[valid] = n_v
+    neo[valid] = np.where(q_v < 1.3, 1.0, 0.0)
+
+    cls_arr = np.select(
+        [
+            valid & (q < 1.3) & (a < 1.0) & (ad < 0.983),
+            valid & (q < 1.3) & (a < 1.0) & (ad >= 0.983),
+            valid & (q < 1.3) & (a >= 1.0) & (q < 1.017),
+            valid & (q < 1.3),
+            valid & (a < 3.2) & (q < 1.666),
+            valid & (a < 2.0) & (q >= 1.666),
+            valid & (a >= 2.0) & (a <= 3.2) & (q >= 1.666),
+            valid & (a > 3.2) & (a < 4.6),
+            valid & (a >= 4.6) & (a <= 5.5) & (e < 0.3),
+            valid & (a >= 4.6) & (a <= 5.5) & (e >= 0.3),
+            valid & (a > 5.5) & (a <= 30.1),
+            valid & (a > 30.1),
+            valid,
+        ],
+        ["IEO", "ATE", "APO", "AMO", "MCA", "IMB", "MBA", "OMB", "TJN", "AST", "CEN", "TNO", "AST"],
+        default="UNK",
+    ).astype(object)
+
+    return pd.DataFrame(
+        {
+            "neo": neo,
+            "H": H,
+            "e": e,
+            "a": a,
+            "q": q,
+            "i": i,
+            "om": om,
+            "w": w,
+            "ma": ma,
+            "ad": ad,
+            "n": n_val,
+            "per": per,
+            "class": cls_arr,
+        }
+    )

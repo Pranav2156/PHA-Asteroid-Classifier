@@ -1,3 +1,4 @@
+import gzip
 import json
 import os
 import pickle
@@ -16,12 +17,14 @@ try:
     from orbital import (
         REQUIRED_INPUT_FEATURES,
         apply_derived_fields_df,
+        build_feature_df_from_7_arrays,
         format_derived_warning_counts,
     )
 except ImportError:
     from .orbital import (
         REQUIRED_INPUT_FEATURES,
         apply_derived_fields_df,
+        build_feature_df_from_7_arrays,
         format_derived_warning_counts,
     )
 
@@ -525,39 +528,68 @@ BINARY_CLASS_NAMES = np.array(
 @app.post("/predict-batch")
 async def predict_batch(request: Request, threshold: float = 0.5) -> Response:
     """
-    Fast binary-columnar inference endpoint ("PHAB" header + 12 Float64 columns + Uint8 classIds).
-    Feeds exact columns to the untouched model.pkl without CSV text parsing overhead.
+    Fast binary-columnar inference endpoint supporting both:
+    - "PHA2": 7 Float32 editable inputs [H, a, e, i, om, w, ma] -> vectorized NumPy derivation
+    - "PHAB": 12 Float64 columns + Uint8 classIds
+    Transparently decompresses gzipped payloads (magic 0x1f 0x8b) for fast WAN / Render uploads.
     """
     raw = await request.body()
-    if len(raw) < 8 or raw[:4] != b"PHAB":
+    if len(raw) >= 2 and raw[:2] == b"\x1f\x8b":
+        try:
+            raw = gzip.decompress(raw)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid gzip batch payload: {exc}")
+
+    if len(raw) < 8:
         raise HTTPException(status_code=400, detail="Invalid binary batch header.")
 
+    magic = raw[:4]
     count = struct.unpack("<I", raw[4:8])[0]
     if count == 0:
         return Response(content=b"", media_type="application/octet-stream")
 
-    expected_len = 8 + count * 97
-    if len(raw) != expected_len:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Batch payload length mismatch: expected {expected_len}, got {len(raw)}.",
-        )
+    if magic == b"PHA2":
+        expected_len = 8 + count * 28
+        if len(raw) != expected_len:
+            raise HTTPException(
+                status_code=400,
+                detail=f"PHA2 payload length mismatch: expected {expected_len}, got {len(raw)}.",
+            )
+        arrays: List[np.ndarray] = []
+        offset = 8
+        stride = count * 4
+        for _ in range(7):
+            arr = np.frombuffer(raw, dtype="<f4", count=count, offset=offset).astype(np.float64)
+            if not np.all(np.isfinite(arr)):
+                arr = np.where(np.isinf(arr), np.nan, arr)
+            arrays.append(arr)
+            offset += stride
+        df = build_feature_df_from_7_arrays(*arrays)
+    elif magic == b"PHAB":
+        expected_len = 8 + count * 97
+        if len(raw) != expected_len:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Batch payload length mismatch: expected {expected_len}, got {len(raw)}.",
+            )
 
-    cols: Dict[str, Any] = {}
-    offset = 8
-    stride_bytes = count * 8
-    for col in BINARY_NUM_COLS:
-        arr = np.frombuffer(raw, dtype="<f8", count=count, offset=offset)
-        if not np.all(np.isfinite(arr)):
-            arr = np.where(np.isinf(arr), np.nan, arr)
-        cols[col] = arr
-        offset += stride_bytes
+        cols: Dict[str, Any] = {}
+        offset = 8
+        stride_bytes = count * 8
+        for col in BINARY_NUM_COLS:
+            arr = np.frombuffer(raw, dtype="<f8", count=count, offset=offset)
+            if not np.all(np.isfinite(arr)):
+                arr = np.where(np.isinf(arr), np.nan, arr)
+            cols[col] = arr
+            offset += stride_bytes
 
-    class_ids = np.frombuffer(raw, dtype=np.uint8, count=count, offset=offset)
-    safe_ids = np.clip(class_ids, 0, len(BINARY_CLASS_NAMES) - 1)
-    cols["class"] = BINARY_CLASS_NAMES[safe_ids]
+        class_ids = np.frombuffer(raw, dtype=np.uint8, count=count, offset=offset)
+        safe_ids = np.clip(class_ids, 0, len(BINARY_CLASS_NAMES) - 1)
+        cols["class"] = BINARY_CLASS_NAMES[safe_ids]
+        df = pd.DataFrame(cols)
+    else:
+        raise HTTPException(status_code=400, detail="Unsupported binary batch magic header.")
 
-    df = pd.DataFrame(cols)
     expected = get_expected_features()
     missing = [c for c in expected if c not in df.columns]
     if missing:

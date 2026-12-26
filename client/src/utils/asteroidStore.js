@@ -456,7 +456,7 @@ export class AsteroidStore {
 
       catalogMatchTotal++;
       if (validOrbit) {
-        // 1=unscored slate, 2=unscored NEO amber, 3=predicted Safe green, 4=predicted PHA red
+        // 1=unscored non-NEO green, 2=unscored NEO amber, 3=predicted Safe green, 4=predicted PHA red
         this.visState[idx] = isScored ? (isPha ? 4 : 3) : isNeo ? 2 : 1;
         filteredValidTotal++;
         if (previewItems.length < catalogLimit) {
@@ -472,7 +472,7 @@ export class AsteroidStore {
             isNeo,
             isScored,
             score: isScored ? score : null,
-            color: isScored ? (isPha ? "#ef4444" : "#22c55e") : isNeo ? "#f59e0b" : "#94a3b8",
+            color: isPha ? "#ef4444" : !isScored && isNeo ? "#f59e0b" : "#22c55e",
           });
         }
       } else {
@@ -982,6 +982,51 @@ export function buildBinaryBatchBuffer(store, activeIndices, start, batchCount) 
       cAd[k] = NaN;
       cN[k] = NaN;
       cPer[k] = NaN;
+    }
+  }
+  return buf;
+}
+
+/**
+ * Compact 7-column Float32 batch ("PHA2"): sends ONLY [H, a, e, i, om, w, ma] (28 bytes/row,
+ * 71% smaller than PHAB) and optionally gzip-compresses via native CompressionStream for fast
+ * uploads over Render / WAN.
+ */
+export async function buildCompactBinaryBatch(store, activeIndices, start, batchCount) {
+  const buf = new ArrayBuffer(8 + 7 * 4 * batchCount);
+  const view = new DataView(buf);
+
+  view.setUint8(0, 80); // P
+  view.setUint8(1, 72); // H
+  view.setUint8(2, 65); // A
+  view.setUint8(3, 50); // 2
+  view.setUint32(4, batchCount, true);
+
+  const cH = new Float32Array(buf, 8 + 0 * batchCount * 4, batchCount);
+  const cA = new Float32Array(buf, 8 + 1 * batchCount * 4, batchCount);
+  const cE = new Float32Array(buf, 8 + 2 * batchCount * 4, batchCount);
+  const cI = new Float32Array(buf, 8 + 3 * batchCount * 4, batchCount);
+  const cOm = new Float32Array(buf, 8 + 4 * batchCount * 4, batchCount);
+  const cW = new Float32Array(buf, 8 + 5 * batchCount * 4, batchCount);
+  const cMa = new Float32Array(buf, 8 + 6 * batchCount * 4, batchCount);
+
+  for (let k = 0; k < batchCount; k++) {
+    const idx = activeIndices[start + k];
+    cH[k] = store.H[idx];
+    cA[k] = store.a[idx];
+    cE[k] = store.e[idx];
+    cI[k] = store.i[idx];
+    cOm[k] = store.om[idx];
+    cW[k] = store.w[idx];
+    cMa[k] = store.ma[idx];
+  }
+
+  if (typeof CompressionStream !== "undefined") {
+    try {
+      const stream = new Blob([buf]).stream().pipeThrough(new CompressionStream("gzip"));
+      return await new Response(stream).arrayBuffer();
+    } catch {
+      // Fall back cleanly to raw uncompressed buffer
     }
   }
   return buf;

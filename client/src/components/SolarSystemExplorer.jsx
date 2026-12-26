@@ -52,7 +52,7 @@ import {
   parseCSVTextToStore,
   parseCSVFileStream,
   collectActiveIndices,
-  buildBinaryBatchBuffer,
+  buildCompactBinaryBatch,
   FLAG_VALID_ORBIT,
   getClassName,
 } from "../utils/asteroidStore";
@@ -105,6 +105,19 @@ function getInitialApiBase() {
     // ignore storage access issues
   }
   return "http://localhost:5000";
+}
+
+function canUseDirectMlUrl(mlUrl) {
+  if (!mlUrl) return false;
+  try {
+    const parsed = new URL(mlUrl);
+    const pageProto = typeof window !== "undefined" ? window.location.protocol : "https:";
+    const isLocalMl = parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost";
+    if (pageProto === "https:" && parsed.protocol !== "https:") return false;
+    return parsed.protocol === "https:" || isLocalMl;
+  } catch {
+    return false;
+  }
 }
 
 function formatEpochDate(offsetDays) {
@@ -848,7 +861,7 @@ export default function SolarSystemExplorer() {
     }
   };
 
-  // -------------------- BATCH-WISE BINARY SCORING (EFFICIENT 1.6M+ MODEL INFERENCE) --------------------
+  // -------------------- PIPELINED GZIP BINARY BATCH SCORING (50k/batch + DIRECT ML FAST-PATH) --------------------
   const handleBatchPredict = async () => {
     const store = storeRef.current;
     if (store.activeCount === 0) {
@@ -867,69 +880,108 @@ export default function SolarSystemExplorer() {
 
     const activeIndices = collectActiveIndices(store);
     const total = activeIndices.length;
-    const BATCH_SIZE = 40000;
-    const totalBatches = Math.max(1, Math.ceil(total / BATCH_SIZE));
+    const BATCH_SIZE = 50000;
+    const tasks = [];
+    for (let start = 0; start < total; start += BATCH_SIZE) {
+      tasks.push({ start, count: Math.min(BATCH_SIZE, total - start) });
+    }
+    const totalBatches = tasks.length;
+
+    let useDirectMl = canUseDirectMlUrl(health?.mlServiceUrl);
+    const directEndpoint = useDirectMl
+      ? `${normalizeApiUrl(health.mlServiceUrl)}/predict-batch?threshold=${encodeURIComponent(threshold)}`
+      : null;
+    const proxyEndpoint = `${resolvedApiBase}/api/predict-batch?threshold=${encodeURIComponent(threshold)}`;
+
+    let nextTaskIdx = 0;
+    let completedBatches = 0;
+    let completedRows = 0;
+
+    const sendBatch = async (payloadBuf) => {
+      if (useDirectMl && directEndpoint) {
+        try {
+          const directRes = await fetch(directEndpoint, {
+            method: "POST",
+            headers: { "Content-Type": "application/octet-stream" },
+            body: payloadBuf,
+            signal: controller.signal,
+          });
+          if (directRes.ok) {
+            return directRes.arrayBuffer();
+          }
+          // Fall back if ML URL rejected direct request (e.g. cold or proxy error)
+          useDirectMl = false;
+        } catch (err) {
+          if (err?.name === "AbortError") throw err;
+          useDirectMl = false;
+        }
+      }
+
+      const res = await fetch(proxyEndpoint, {
+        method: "POST",
+        headers: { "Content-Type": "application/octet-stream" },
+        body: payloadBuf,
+        signal: controller.signal,
+      });
+
+      if (!res.ok) {
+        let errText = "Batch prediction failed";
+        try {
+          const errJson = await res.json();
+          if (errJson?.error) errText = errJson.error;
+        } catch {
+          // ignore parse errors
+        }
+        throw new Error(errText);
+      }
+      return res.arrayBuffer();
+    };
 
     try {
       setBatchProgress({ scored: 0, total, pct: 0, batchNum: 0, totalBatches });
 
-      for (let batchNum = 1, start = 0; start < total; start += BATCH_SIZE, batchNum++) {
-        if (controller.signal.aborted) break;
+      const worker = async () => {
+        while (!controller.signal.aborted) {
+          const myIdx = nextTaskIdx++;
+          if (myIdx >= tasks.length) return;
+          const { start, count } = tasks[myIdx];
 
-        const batchCount = Math.min(BATCH_SIZE, total - start);
-        const batchBuf = buildBinaryBatchBuffer(store, activeIndices, start, batchCount);
-
-        const res = await fetch(
-          `${resolvedApiBase}/api/predict-batch?threshold=${encodeURIComponent(threshold)}`,
-          {
-            method: "POST",
-            headers: { "Content-Type": "application/octet-stream" },
-            body: batchBuf,
-            signal: controller.signal,
+          const batchBuf = await buildCompactBinaryBatch(store, activeIndices, start, count);
+          const resBuf = await sendBatch(batchBuf);
+          const probs = new Float32Array(resBuf);
+          const limit = Math.min(count, probs.length);
+          for (let k = 0; k < limit; k++) {
+            store.scores[activeIndices[start + k]] = probs[k];
           }
-        );
 
-        if (!res.ok) {
-          let errText = "Batch prediction failed";
-          try {
-            const errJson = await res.json();
-            if (errJson?.error) errText = errJson.error;
-          } catch {
-            // ignore parse errors
-          }
-          throw new Error(errText);
-        }
+          completedBatches++;
+          completedRows += count;
+          setBatchProgress({
+            scored: completedRows,
+            total,
+            pct: Math.min(100, Math.round((completedRows / total) * 100)),
+            batchNum: completedBatches,
+            totalBatches,
+          });
+          setStoreSeq((s) => s + 1);
 
-        const resBuf = await res.arrayBuffer();
-        const probs = new Float32Array(resBuf);
-        const limit = Math.min(batchCount, probs.length);
-        for (let k = 0; k < limit; k++) {
-          store.scores[activeIndices[start + k]] = probs[k];
-        }
-
-        const end = start + batchCount;
-        setBatchProgress({
-          scored: end,
-          total,
-          pct: Math.round((end / total) * 100),
-          batchNum,
-          totalBatches,
-        });
-        setStoreSeq((s) => s + 1);
-
-        if (!isCustom && selectedIdx >= 0) {
-          const curProb = store.getScore(selectedIdx);
-          if (curProb !== null) {
-            const pred = curProb >= threshold ? 1 : 0;
-            setActiveResult({
-              probability: curProb,
-              prediction: pred,
-              label: pred === 1 ? "PHA (Potentially Hazardous)" : "Non-PHA (Safe)",
-              threshold,
-            });
+          if (!isCustom && selectedIdx >= 0) {
+            const curProb = store.getScore(selectedIdx);
+            if (curProb !== null) {
+              const pred = curProb >= threshold ? 1 : 0;
+              setActiveResult({
+                probability: curProb,
+                prediction: pred,
+                label: pred === 1 ? "PHA (Potentially Hazardous)" : "Non-PHA (Safe)",
+                threshold,
+              });
+            }
           }
         }
-      }
+      };
+
+      const concurrency = Math.min(2, totalBatches);
+      await Promise.all(Array.from({ length: concurrency }, () => worker()));
     } catch (err) {
       if (err?.name !== "AbortError") {
         setErrorMsg(
@@ -1224,7 +1276,7 @@ export default function SolarSystemExplorer() {
           }
         }
 
-        // Selected / Custom Target Orbit Curve (PHA/Safe colors strictly from model prediction)
+        // Selected / Custom Target Orbit Curve (PHA strictly from model prediction; unscored Non-NEO green)
         const activePred = s.activeResult;
         const activeColor = activePred
           ? activePred.probability >= s.threshold
@@ -1234,7 +1286,7 @@ export default function SolarSystemExplorer() {
           ? "#f97316"
           : Number(s.formState?.neo) === 1
           ? "#f59e0b"
-          : "#94a3b8";
+          : "#22c55e";
 
         if (s.activeElements.hasValidOrbit && s.activeOrbitCurve.length > 0) {
           drawProjectedOrbitCurve(bgCtx, s.activeOrbitCurve, s.scaleMode, cam, vp, activeColor, 1.9);
@@ -1296,8 +1348,7 @@ export default function SolarSystemExplorer() {
             );
             if (!pos) continue;
             const proj = projectWorldPoint(mapRadialVec(pos, s.scaleMode), cam, vp);
-            fgCtx.fillStyle =
-              st === 4 ? "#ef4444" : st === 3 ? "#22c55e" : st === 2 ? "#f59e0b" : "#94a3b8";
+            fgCtx.fillStyle = st === 4 ? "#ef4444" : st === 2 ? "#f59e0b" : "#22c55e";
             fgCtx.fillRect(proj.sx - sz * 0.5, proj.sy - sz * 0.5, sz, sz);
           }
         }
@@ -2417,22 +2468,18 @@ export default function SolarSystemExplorer() {
                   )}
                 </div>
 
-                <div className="flex items-center justify-between border-t border-[#222222] bg-[#070707] px-2.5 py-1.5 font-mono text-[10px] text-neutral-400">
+                <div className="flex items-center justify-between border-t border-[#222222] bg-[#070707] px-3 py-1.5 font-mono text-[10px] text-neutral-400">
                   <span className="flex items-center gap-1">
                     <span className="h-1.5 w-1.5 rounded-full bg-red-500" />
                     PHA
-                  </span>
-                  <span className="flex items-center gap-1">
-                    <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
-                    Safe
                   </span>
                   <span className="flex items-center gap-1">
                     <span className="h-1.5 w-1.5 rounded-full bg-amber-500" />
                     NEO
                   </span>
                   <span className="flex items-center gap-1">
-                    <span className="h-1.5 w-1.5 rounded-full bg-[#94a3b8]" />
-                    Unscored
+                    <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
+                    Safe / Non-NEO
                   </span>
                 </div>
               </>
